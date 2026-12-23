@@ -11,6 +11,82 @@ const DATABASE_VERSION = 2
 const HISTORY_STORE = 'history'
 const DRAFT_STORE = 'drafts'
 const SESSION_STORAGE_KEY = 'sub2api-image-generation-sessions-v1'
+const SESSION_ASSET_PREFIX = '/api/v1/image-sessions/assets/'
+const ASSET_FETCH_CONCURRENCY = 4
+const ASSET_CACHE_MAX_ENTRIES = 120
+
+export function isSessionAssetURL(url?: string): boolean {
+  return Boolean(url && url.startsWith(SESSION_ASSET_PREFIX))
+}
+
+let activeAssetFetches = 0
+const assetFetchQueue: Array<() => void> = []
+
+function runWithAssetSlot<T>(task: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      activeAssetFetches += 1
+      task()
+        .then(resolve, reject)
+        .finally(() => {
+          activeAssetFetches -= 1
+          const next = assetFetchQueue.shift()
+          if (next) next()
+        })
+    }
+    if (activeAssetFetches < ASSET_FETCH_CONCURRENCY) {
+      start()
+    } else {
+      assetFetchQueue.push(start)
+    }
+  })
+}
+
+const assetBlobCache = new Map<string, Blob>()
+const assetBlobInflight = new Map<string, Promise<Blob>>()
+const uploadedBlobsBySession = new WeakMap<Blob, Map<string, string>>()
+const fetchedAssetURLByBlob = new WeakMap<Blob, string>()
+
+function normalizeAssetPath(url: string): string {
+  return new URL(url, window.location.origin).pathname
+}
+
+function getCachedAssetBlob(path: string): Blob | undefined {
+  const cached = assetBlobCache.get(path)
+  if (!cached) return undefined
+  // Refresh LRU order.
+  assetBlobCache.delete(path)
+  assetBlobCache.set(path, cached)
+  return cached
+}
+
+function setCachedAssetBlob(path: string, blob: Blob): void {
+  if (assetBlobCache.has(path)) assetBlobCache.delete(path)
+  assetBlobCache.set(path, blob)
+  while (assetBlobCache.size > ASSET_CACHE_MAX_ENTRIES) {
+    const oldestKey = assetBlobCache.keys().next().value
+    if (oldestKey === undefined) break
+    assetBlobCache.delete(oldestKey)
+  }
+}
+
+function getUploadedAssetURL(sessionId: string, blob: Blob): string | undefined {
+  return uploadedBlobsBySession.get(blob)?.get(sessionId)
+}
+
+function setUploadedAssetURL(sessionId: string, blob: Blob, url: string): void {
+  let bySession = uploadedBlobsBySession.get(blob)
+  if (!bySession) {
+    bySession = new Map<string, string>()
+    uploadedBlobsBySession.set(blob, bySession)
+  }
+  bySession.set(sessionId, url)
+}
+
+export function clearImageAssetCache(): void {
+  assetBlobCache.clear()
+  assetBlobInflight.clear()
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -55,7 +131,7 @@ export async function listLocalImageHistory(): Promise<ImageGenerationHistoryRec
 export async function getImageHistory(id: string): Promise<ImageGenerationHistoryRecord | undefined> {
 	try {
 		const { data } = await apiClient.get<ImageGenerationHistoryRecord>(`/image-sessions/records/${encodeURIComponent(id)}`)
-		return hydrateRecord(data)
+		return hydrateImageHistoryRecord(data)
 	} catch (error) {
 		if ((error as { status?: number }).status === 404) return undefined
 		throw error
@@ -77,27 +153,31 @@ export async function deleteImageHistory(id: string): Promise<void> {
 	await apiClient.delete(`/image-sessions/records/${encodeURIComponent(id)}`)
 }
 
-export async function listImageHistory(): Promise<ImageGenerationHistoryRecord[]> {
-	const { data } = await apiClient.get<ImageGenerationHistoryRecord[]>('/image-sessions/records')
-	return Promise.all(data.map(hydrateRecord))
+export async function listImageHistory(sessionId?: string): Promise<ImageGenerationHistoryRecord[]> {
+	const { data } = await apiClient.get<ImageGenerationHistoryRecord[]>(
+		'/image-sessions/records',
+		sessionId ? { params: { session_id: sessionId } } : undefined,
+	)
+	return data
 }
 
-const uploadedBlobs = new WeakMap<Blob, string>()
-
 async function uploadImage(sessionId: string, blob: Blob): Promise<string> {
-	const existing = uploadedBlobs.get(blob)
+	const existing = getUploadedAssetURL(sessionId, blob)
 	if (existing) return existing
 	const form = new FormData()
 	form.append('file', blob, 'image')
 	const { data } = await apiClient.post<{ url: string }>(`/image-sessions/${encodeURIComponent(sessionId)}/assets`, form, {
 		headers: { 'Content-Type': 'multipart/form-data' },
 	})
-	uploadedBlobs.set(blob, data.url)
+	setUploadedAssetURL(sessionId, blob, data.url)
 	return data.url
 }
 
 async function storeImage(sessionId: string, image: ImageGenerationHistoryRecord['images'][number]) {
-	if (image.url.startsWith('/api/v1/image-sessions/assets/') && image.blob && uploadedBlobs.get(image.blob) === image.url) {
+	if (
+		isSessionAssetURL(image.url) &&
+		(!image.blob || fetchedAssetURLByBlob.get(image.blob) === image.url || getUploadedAssetURL(sessionId, image.blob) === image.url)
+	) {
 		const { blob: _blob, ...metadata } = image
 		return metadata
 	}
@@ -112,36 +192,78 @@ async function storeImage(sessionId: string, image: ImageGenerationHistoryRecord
 }
 
 async function storeReference(sessionId: string, image: ImageGenerationReferenceImage) {
+	if (
+		isSessionAssetURL(image.assetUrl) &&
+		(!image.blob || fetchedAssetURLByBlob.get(image.blob) === image.assetUrl || getUploadedAssetURL(sessionId, image.blob) === image.assetUrl)
+	) {
+		const { blob: _blob, ...metadata } = image
+		return metadata
+	}
 	const { blob, ...metadata } = image
+	if (!blob) return metadata
 	return { ...metadata, assetUrl: await uploadImage(sessionId, blob) }
 }
 
 async function storeLegacyReference(sessionId: string, image: NonNullable<ImageGenerationHistoryRecord['referenceImage']>) {
+	if (
+		isSessionAssetURL(image.assetUrl) &&
+		(!image.blob || fetchedAssetURLByBlob.get(image.blob) === image.assetUrl || getUploadedAssetURL(sessionId, image.blob) === image.assetUrl)
+	) {
+		return { name: image.name, mimeType: image.mimeType, assetUrl: image.assetUrl }
+	}
 	return { name: image.name, mimeType: image.mimeType, assetUrl: await uploadImage(sessionId, image.blob) }
 }
 
-async function readAsset(url: string): Promise<Blob> {
-	const path = new URL(url, window.location.origin).pathname
-	const { data } = await apiClient.get<Blob>(path.replace(/^\/api\/v1/, ''), { responseType: 'blob' })
-	uploadedBlobs.set(data, url)
-	return data
+export async function readImageAsset(url: string): Promise<Blob> {
+	const path = normalizeAssetPath(url)
+	const cached = getCachedAssetBlob(path)
+	if (cached) return cached
+	const inflight = assetBlobInflight.get(path)
+	if (inflight) return inflight
+	const promise = runWithAssetSlot(async () => {
+		const { data } = await apiClient.get<Blob>(path.replace(/^\/api\/v1/, ''), { responseType: 'blob' })
+		fetchedAssetURLByBlob.set(data, url)
+		setCachedAssetBlob(path, data)
+		return data
+	}).finally(() => {
+		assetBlobInflight.delete(path)
+	})
+	assetBlobInflight.set(path, promise)
+	return promise
 }
 
 async function hydrateReference(image: ImageGenerationReferenceImage): Promise<ImageGenerationReferenceImage> {
-	return { ...image, blob: await readAsset(image.assetUrl || '') }
+	if (!isSessionAssetURL(image.assetUrl) || image.blob) return image
+	return { ...image, blob: await readImageAsset(image.assetUrl || '') }
 }
 
-async function hydrateRecord(record: ImageGenerationHistoryRecord): Promise<ImageGenerationHistoryRecord> {
-	const imageResults = await Promise.allSettled(record.images.map(image => readAsset(image.url)))
+export async function hydrateImageHistoryRecord(record: ImageGenerationHistoryRecord): Promise<ImageGenerationHistoryRecord> {
+	const imageResults = await Promise.allSettled(
+		record.images.map(image => (isSessionAssetURL(image.url) && !image.blob ? readImageAsset(image.url) : Promise.resolve(image.blob))),
+	)
 	const referenceResults = await Promise.allSettled((record.referenceImages || []).map(hydrateReference))
 	const maskResult = record.maskImage ? await Promise.allSettled([hydrateReference(record.maskImage)]) : []
-	const legacyResult = record.referenceImage ? await Promise.allSettled([readAsset(record.referenceImage.assetUrl || '')]) : []
+	const legacyResult = record.referenceImage
+		? await Promise.allSettled([
+			isSessionAssetURL(record.referenceImage.assetUrl) && !record.referenceImage.blob
+				? readImageAsset(record.referenceImage.assetUrl || '')
+				: Promise.resolve(record.referenceImage.blob),
+		])
+		: []
 	return {
 		...record,
-		images: record.images.map((image, index) => imageResults[index].status === 'fulfilled' ? { ...image, blob: imageResults[index].value } : image),
-		referenceImages: referenceResults.filter(result => result.status === 'fulfilled').map(result => result.value),
-		maskImage: maskResult[0]?.status === 'fulfilled' ? maskResult[0].value : undefined,
-		referenceImage: record.referenceImage && legacyResult[0]?.status === 'fulfilled' ? { ...record.referenceImage, blob: legacyResult[0].value } : undefined,
+		images: record.images.map((image, index) => {
+			const result = imageResults[index]
+			return result.status === 'fulfilled' && result.value ? { ...image, blob: result.value } : image
+		}),
+		referenceImages: (record.referenceImages || []).map((image, index) => {
+			const result = referenceResults[index]
+			return result.status === 'fulfilled' ? result.value : image
+		}),
+		maskImage: maskResult[0]?.status === 'fulfilled' ? maskResult[0].value : record.maskImage,
+		referenceImage: record.referenceImage && legacyResult[0]?.status === 'fulfilled' && legacyResult[0].value
+			? { ...record.referenceImage, blob: legacyResult[0].value }
+			: record.referenceImage,
 	}
 }
 
