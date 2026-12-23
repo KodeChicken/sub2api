@@ -80,6 +80,8 @@ var definitions = []permissionDefinition{
 	{Permission{"ops.alerts.read", "读取全站告警规则与事件", "监控", "global"}, []string{"GET /ops/alert-rules", "GET /ops/alert-events", "GET /ops/alert-events/:id"}},
 	{Permission{"ops.alerts.write", "修改告警规则、状态与静默", "监控", "global"}, []string{"POST /ops/alert-rules", "PUT /ops/alert-rules/:id", "DELETE /ops/alert-rules/:id", "PUT /ops/alert-events/:id/status", "POST /ops/alert-silences"}},
 	{Permission{"system.read", "读取系统版本与可更新版本", "系统", "global"}, []string{"GET /system/version", "GET /system/check-updates", "GET /system/rollback-versions"}},
+	{Permission{"cdk_redeem.config.read", "读取 CDK 兑换中心配置", "CDK 兑换", "global"}, []string{"GET /cdk-redeem/config"}},
+	{Permission{"cdk_redeem.config.write", "修改与测试 CDK 兑换中心配置", "CDK 兑换", "global"}, []string{"PUT /cdk-redeem/config", "POST /cdk-redeem/test"}},
 }
 
 func PermissionCatalog() []Permission {

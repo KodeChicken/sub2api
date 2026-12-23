@@ -132,6 +132,21 @@ func RegisterAdminRoutes(
 
 		// 操作审计日志
 		registerAuditLogRoutes(admin, h, stepUpAuth)
+
+		// CDK 兑换中心配置
+		registerCDKRedeemAdminRoutes(admin, h, stepUpAuth)
+	}
+}
+
+func registerCDKRedeemAdminRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAuth middleware.StepUpAuthMiddleware) {
+	if h == nil || h.Admin == nil || h.Admin.CDKRedeem == nil {
+		return
+	}
+	cdk := admin.Group("/cdk-redeem")
+	{
+		cdk.GET("/config", h.Admin.CDKRedeem.GetConfig)
+		cdk.PUT("/config", gin.HandlerFunc(stepUpAuth), h.Admin.CDKRedeem.UpdateConfig)
+		cdk.POST("/test", gin.HandlerFunc(stepUpAuth), h.Admin.CDKRedeem.TestConnection)
 	}
 }
 

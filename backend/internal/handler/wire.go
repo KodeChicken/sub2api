@@ -47,6 +47,7 @@ func ProvideAdminHandlers(
 	affiliateHandler *admin.AffiliateHandler,
 	complianceHandler *admin.ComplianceHandler,
 	auditLogHandler *admin.AuditLogHandler,
+	cdkRedeemHandler *admin.CDKRedeemHandler,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
 	opencodeGoUsage *service.OpenCodeGoUsageService,
@@ -93,6 +94,7 @@ func ProvideAdminHandlers(
 		Affiliate:              affiliateHandler,
 		Compliance:             complianceHandler,
 		AuditLog:               auditLogHandler,
+		CDKRedeem:              cdkRedeemHandler,
 	}
 }
 
@@ -218,6 +220,7 @@ func ProvideHandlers(
 	asyncImageHandler *AsyncImageHandler,
 	batchImageHandler *BatchImageHandler,
 	imageSessionHandler *ImageSessionHandler,
+	cdkRedeemHandler *CDKRedeemHandler,
 	_ *service.IdempotencyCoordinator,
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
@@ -246,6 +249,7 @@ func ProvideHandlers(
 		AsyncImage:       asyncImageHandler,
 		BatchImage:       batchImageHandler,
 		ImageSession:     imageSessionHandler,
+		CDKRedeem:        cdkRedeemHandler,
 	}
 }
 
@@ -274,6 +278,7 @@ var ProviderSet = wire.NewSet(
 	ProvideAsyncImageHandler,
 	NewImageSessionHandler,
 	ProvideBatchImageHandler,
+	NewCDKRedeemHandler,
 
 	// Admin handlers
 	admin.NewDashboardHandler,
@@ -311,6 +316,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewAffiliateHandler,
 	admin.NewComplianceHandler,
 	admin.NewAuditLogHandler,
+	admin.NewCDKRedeemHandler,
 
 	// AdminHandlers and Handlers constructors
 	ProvideAdminHandlers,

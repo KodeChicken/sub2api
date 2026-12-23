@@ -394,6 +394,17 @@ func (s *SettingService) SetOnUpdateCallback(callback func()) {
 	s.onUpdate = callback
 }
 
+// InvalidatePublicSettingsCache triggers the registered settings update callback
+// (e.g., invalidating the embedded frontend HTML cache after feature flag changes).
+func (s *SettingService) InvalidatePublicSettingsCache() {
+	if s == nil {
+		return
+	}
+	if s.onUpdate != nil {
+		s.onUpdate()
+	}
+}
+
 // SubscribeChannelMonitorRuntime registers a listener that is invoked after
 // settings are successfully persisted (and process caches refreshed).
 // Used by ChannelMonitorRunner / ChannelMonitorV2Aggregator for immediate
