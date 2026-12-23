@@ -838,3 +838,421 @@ func (s *CDKRedeemService) BatchQueryCodes(ctx context.Context, codes []string) 
 			Status:       sanitizeWhiteLabelText(item.Status),
 			Used:         item.Used,
 			UsedAt:       item.UsedAt,
+			Product:      sanitizeWhiteLabelText(item.Product),
+			Plan:         sanitizeWhiteLabelText(item.Plan),
+			PlanID:       sanitizeWhiteLabelText(item.PlanID),
+			AccountEmail: item.AccountEmail,
+			MessageCode:  msgCode,
+		})
+	}
+	maxVal := resp.Max
+	if maxVal <= 0 {
+		maxVal = cdki.MaxBatchQueryCodes
+	}
+	return &SanitizedBatchCodeLookup{
+		Total:   resp.Total,
+		Max:     maxVal,
+		Results: results,
+	}, nil
+}
+
+// CheckAccount checks account eligibility and strips all quote/quotes pricing fields.
+func (s *CDKRedeemService) CheckAccount(ctx context.Context, session json.RawMessage) (*SanitizedAccountCheck, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	normalizedSession, err := cdki.NormalizeSessionJSON(session)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	resp, err := client.CheckAccount(ctx, normalizedSession)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	plans := make([]SanitizedUpgradePlan, 0, len(resp.Upgrade.Plans))
+	for _, p := range resp.Upgrade.Plans {
+		plans = append(plans, SanitizedUpgradePlan{
+			ID:       sanitizeWhiteLabelText(p.ID),
+			Label:    sanitizeWhiteLabelText(p.Label),
+			Eligible: p.Eligible,
+			Reason:   sanitizeWhiteLabelText(p.Reason),
+		})
+	}
+	return &SanitizedAccountCheck{
+		AccountEmail:  resp.AccountEmail,
+		AccountStatus: sanitizeWhiteLabelText(resp.AccountStatus),
+		CurrentPlan:   sanitizeWhiteLabelText(resp.CurrentPlan),
+		Plus50PercentDiscount: SanitizedDiscountEligibility{
+			Eligible:   resp.Plus50PercentDiscount.Eligible,
+			PercentOff: resp.Plus50PercentDiscount.PercentOff,
+			Reason:     sanitizeWhiteLabelText(resp.Plus50PercentDiscount.Reason),
+		},
+		Upgrade: SanitizedUpgradeEligibility{
+			Eligible: resp.Upgrade.Eligible,
+			Reason:   sanitizeWhiteLabelText(resp.Upgrade.Reason),
+			Plans:    plans,
+		},
+	}, nil
+}
+
+func (s *CDKRedeemService) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
+}
+
+func (s *CDKRedeemService) requireOrderToken(orderID, token string) error {
+	if !s.VerifyOrderToken(orderID, token, s.now()) {
+		return ErrCDKOrderTokenInvalid
+	}
+	return nil
+}
+
+func (s *CDKRedeemService) activeClient(ctx context.Context) (*cdki.Client, error) {
+	if s == nil || s.settingRepo == nil {
+		return nil, ErrCDKRedeemDisabled
+	}
+	vals, err := s.settingRepo.GetMultiple(ctx, []string{
+		SettingKeyCDKRedeemEnabled,
+		SettingKeyCDKRedeemAPIBaseURL,
+		SettingKeyCDKRedeemAPIKeyEncrypted,
+	})
+	if err != nil || vals[SettingKeyCDKRedeemEnabled] != "true" {
+		return nil, ErrCDKRedeemDisabled
+	}
+	encrypted := strings.TrimSpace(vals[SettingKeyCDKRedeemAPIKeyEncrypted])
+	if encrypted == "" || s.encryptor == nil {
+		return nil, ErrCDKRedeemNotConfigured
+	}
+	apiKey, err := s.encryptor.Decrypt(encrypted)
+	if err != nil || strings.TrimSpace(apiKey) == "" {
+		return nil, ErrCDKRedeemNotConfigured
+	}
+	baseURL := strings.TrimSpace(vals[SettingKeyCDKRedeemAPIBaseURL])
+	client, err := s.newClient(baseURL, apiKey)
+	if err != nil {
+		return nil, ErrCDKRedeemNotConfigured
+	}
+	return client, nil
+}
+
+func (s *CDKRedeemService) newClient(baseURL, apiKey string) (*cdki.Client, error) {
+	var opts []cdki.Option
+	if s.allowInsecureLocalForTest {
+		opts = append(opts, cdki.WithAllowInsecureLocalForTest())
+	}
+	if s.httpClientForTest != nil {
+		opts = append(opts, cdki.WithHTTPClient(s.httpClientForTest))
+	}
+	return cdki.NewClient(baseURL, apiKey, opts...)
+}
+
+func validateIdempotencyKey(raw string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if len(key) < cdkMinIdemKeyLen || len(key) > cdkMaxIdemKeyLen {
+		return "", infraerrors.BadRequest("INVALID_IDEMPOTENCY_KEY", "Idempotency-Key length must be between 8 and 128 characters")
+	}
+	return key, nil
+}
+
+// MaskCDKAPIKey returns a masked representation of an API key (e.g. cdk_****1234).
+func MaskCDKAPIKey(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	if len(key) <= 4 {
+		return "****"
+	}
+	if len(key) <= 8 {
+		return key[:2] + "****" + key[len(key)-2:]
+	}
+	return key[:4] + "****" + key[len(key)-4:]
+}
+
+func sanitizeRedemption(r *cdki.Redemption) *SanitizedRedemption {
+	if r == nil {
+		return nil
+	}
+	var action *CDKRequiredAction
+	srcAction := r.RequiredAction
+	if srcAction == nil {
+		srcAction = r.RequiresAction
+	}
+	if srcAction != nil && strings.TrimSpace(srcAction.Type) != "" {
+		action = &CDKRequiredAction{
+			Type:      sanitizeWhiteLabelText(srcAction.Type),
+			ExpiresAt: srcAction.ExpiresAt,
+		}
+	}
+	resultErrCode := sanitizeErrorCode(r.ResultErrorCode)
+	if resultErrCode == "" && r.Result != nil {
+		resultErrCode = firstNonEmpty(sanitizeErrorCode(r.Result.ErrorCode), sanitizeErrorCode(r.Result.Code))
+	}
+	return &SanitizedRedemption{
+		ID:               r.ID,
+		Status:           sanitizeWhiteLabelText(r.Status),
+		AccountEmail:     r.AccountEmail,
+		Product:          sanitizeWhiteLabelText(r.Product),
+		Plan:             sanitizeWhiteLabelText(r.Plan),
+		PlanID:           sanitizeWhiteLabelText(r.PlanID),
+		ClientRequestID:  r.ClientRequestID,
+		CanResubmit:      r.CanResubmit,
+		CanUpdateSession: r.CanUpdateSession,
+		RequiredAction:   action,
+		ResultErrorCode:  resultErrCode,
+		CreatedAt:        r.CreatedAt,
+		UpdatedAt:        r.UpdatedAt,
+		Version:          r.Version,
+	}
+}
+
+func sanitizeInvoice(inv *cdki.Invoice) *SanitizedInvoice {
+	if inv == nil {
+		return nil
+	}
+	return &SanitizedInvoice{
+		ID:            inv.ID,
+		OrderID:       inv.OrderID,
+		InvoiceNumber: sanitizeWhiteLabelText(inv.InvoiceNumber),
+		Status:        sanitizeWhiteLabelText(inv.Status),
+		AccountEmail:  inv.AccountEmail,
+		Product:       sanitizeWhiteLabelText(inv.Product),
+		Plan:          sanitizeWhiteLabelText(inv.Plan),
+		BillingName:   sanitizeWhiteLabelText(inv.BillingName),
+		IssuedAt:      inv.IssuedAt,
+		CreatedAt:     inv.CreatedAt,
+	}
+}
+
+func sanitizeWhiteLabelText(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = reCDKVendorURL.ReplaceAllString(s, "")
+	s = reCDKVendorTerms.ReplaceAllString(s, "")
+	s = reMultiSpace.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+func sanitizeErrorCode(raw string) string {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	if code == "" || !reCDKEnumCode.MatchString(code) {
+		return ""
+	}
+	if strings.Contains(code, "CDKI") || strings.Contains(code, "AICDK") || strings.Contains(code, "GETCODEX") {
+		return ""
+	}
+	return code
+}
+
+func isForbiddenSummaryKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, needle := range []string{
+		"url", "link", "quote", "price", "amount", "cost", "fee",
+		"payment", "request_id", "provider", "vendor", "supplier",
+		"cdki", "aicdk", "getcodex",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeRawSummary(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return ""
+		}
+		return sanitizeWhiteLabelText(s)
+	case '{':
+		var m map[string]any
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			return ""
+		}
+		entries := formatSummaryObject(m, "")
+		return strings.Join(entries, "; ")
+	default:
+		return ""
+	}
+}
+
+func formatSummaryObject(m map[string]any, prefix string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if !isForbiddenSummaryKey(k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var entries []string
+	for _, k := range keys {
+		label := k
+		if prefix != "" {
+			label = prefix + "." + k
+		}
+		switch val := m[k].(type) {
+		case string:
+			if s := sanitizeWhiteLabelText(val); s != "" {
+				entries = append(entries, label+": "+s)
+			}
+		case bool:
+			entries = append(entries, label+": "+strconv.FormatBool(val))
+		case float64:
+			entries = append(entries, label+": "+strconv.FormatFloat(val, 'f', -1, 64))
+		case map[string]any:
+			entries = append(entries, formatSummaryObject(val, label)...)
+		case []any:
+			if items := formatSummarySlice(val); len(items) > 0 {
+				entries = append(entries, label+": "+strings.Join(items, ", "))
+			}
+		}
+	}
+	return entries
+}
+
+func formatSummarySlice(items []any) []string {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		switch val := item.(type) {
+		case string:
+			if s := sanitizeWhiteLabelText(val); s != "" {
+				out = append(out, s)
+			}
+		case bool:
+			out = append(out, strconv.FormatBool(val))
+		case float64:
+			out = append(out, strconv.FormatFloat(val, 'f', -1, 64))
+		case map[string]any:
+			if sub := formatSummaryObject(val, ""); len(sub) > 0 {
+				out = append(out, strings.Join(sub, ", "))
+			}
+		}
+	}
+	return out
+}
+
+func mapCDKIError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, cdki.ErrInvalidSession):
+		return infraerrors.BadRequest("SESSION_TOKEN_INVALID", "account session must be a valid JSON object")
+	case errors.Is(err, cdki.ErrInvalidOrderID):
+		return infraerrors.BadRequest("INVALID_ORDER_ID", "invalid order identifier")
+	case errors.Is(err, cdki.ErrInvalidBatchSize):
+		return infraerrors.BadRequest("INVALID_BATCH_SIZE", "batch query must contain between 1 and 100 codes")
+	case errors.Is(err, cdki.ErrEmptyCode):
+		return infraerrors.BadRequest("INVALID_CODE", "redemption code is required")
+	case errors.Is(err, context.DeadlineExceeded):
+		return infraerrors.GatewayTimeout("CDK_UPSTREAM_TIMEOUT", "redemption service timed out, please try again")
+	}
+
+	apiErr, ok := cdki.AsAPIError(err)
+	if !ok {
+		return ErrCDKUpstreamUnavailable
+	}
+
+	code := sanitizeErrorCode(apiErr.Code)
+	meta := map[string]string{}
+	if apiErr.RetryAfter > 0 {
+		meta["retry_after"] = strconv.Itoa(apiErr.RetryAfter)
+	}
+	if apiErr.Uncertain || code == "OUTCOME_UNKNOWN" {
+		meta["uncertain"] = "true"
+	}
+
+	var appErr *infraerrors.ApplicationError
+
+	// Never propagate HTTP 401 or upstream auth/IP/scope rejections to callers.
+	switch apiErr.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		appErr = ErrCDKUpstreamUnavailable
+	default:
+		switch code {
+		case "UNAUTHORIZED", "FORBIDDEN", "INVALID_API_KEY", "API_KEY_EXPIRED",
+			"API_KEY_DISABLED", "IP_NOT_ALLOWED", "INSUFFICIENT_SCOPE", "SCOPE_DENIED":
+			appErr = ErrCDKUpstreamUnavailable
+		case "CDK_LOCKED":
+			appErr = infraerrors.Conflict("CDK_LOCKED", "this code is currently locked by another request")
+		case "INVALID_CODE":
+			appErr = infraerrors.BadRequest("INVALID_CODE", "invalid redemption code")
+		case "CODE_NOT_FOUND":
+			appErr = infraerrors.NotFound("CODE_NOT_FOUND", "redemption code not found")
+		case "CODE_ALREADY_USED":
+			appErr = infraerrors.Conflict("CODE_ALREADY_USED", "this redemption code has already been used")
+		case "CODE_EXPIRED":
+			appErr = infraerrors.New(http.StatusGone, "CODE_EXPIRED", "this redemption code has expired")
+		case "SESSION_TOKEN_EXPIRED":
+			appErr = infraerrors.New(http.StatusUnprocessableEntity, "SESSION_TOKEN_EXPIRED", "account session has expired, please sign in again")
+		case "SESSION_TOKEN_INVALID", "INVALID_SESSION":
+			appErr = infraerrors.BadRequest("SESSION_TOKEN_INVALID", "invalid account session")
+		case "INVALID_BILLING_NAME":
+			appErr = infraerrors.BadRequest("INVALID_BILLING_NAME", "invalid billing name")
+		case "INVALID_BILLING_ADDRESS":
+			appErr = infraerrors.BadRequest("INVALID_BILLING_ADDRESS", "invalid billing address")
+		case "ACCOUNT_COOLDOWN":
+			appErr = infraerrors.New(http.StatusUnprocessableEntity, "ACCOUNT_COOLDOWN", "account is temporarily in cooldown, please retry later")
+		case "VERIFICATION_UNAVAILABLE":
+			appErr = infraerrors.Conflict("VERIFICATION_UNAVAILABLE", "verification is not currently available for this order")
+		case "VERIFICATION_NOT_COMPLETED":
+			appErr = infraerrors.New(http.StatusUnprocessableEntity, "VERIFICATION_NOT_COMPLETED", "verification has not been completed yet")
+		case "IDEMPOTENCY_CONFLICT":
+			appErr = infraerrors.Conflict("IDEMPOTENCY_CONFLICT", "idempotency key conflict, please retry with a new key")
+		case "OUTCOME_UNKNOWN":
+			appErr = infraerrors.ServiceUnavailable("OUTCOME_UNKNOWN", "request outcome is uncertain, please check order status before retrying")
+		case "RATE_LIMITED", "TOO_MANY_REQUESTS":
+			appErr = infraerrors.TooManyRequests("RATE_LIMITED", "too many requests, please retry later")
+		case "REDEMPTION_NOT_FOUND", "ORDER_NOT_FOUND":
+			appErr = infraerrors.NotFound(code, "order not found")
+		case "INVOICE_NOT_FOUND":
+			appErr = infraerrors.NotFound("INVOICE_NOT_FOUND", "invoice is not available yet")
+		case "INVALID_REDEMPTION_TOKEN":
+			appErr = infraerrors.BadRequest("INVALID_REDEMPTION_TOKEN", "invalid or expired redemption token")
+		case "INVALID_PREFLIGHT_TOKEN":
+			appErr = infraerrors.BadRequest("INVALID_PREFLIGHT_TOKEN", "invalid or expired preflight token")
+		case "INVALID_IDEMPOTENCY_KEY":
+			appErr = infraerrors.BadRequest("INVALID_IDEMPOTENCY_KEY", "invalid idempotency key")
+		case "REDEMPTION_NOT_CANCELLABLE":
+			appErr = infraerrors.Conflict("REDEMPTION_NOT_CANCELLABLE", "order cannot be cancelled in its current state")
+		default:
+			switch apiErr.StatusCode {
+			case http.StatusBadRequest:
+				appErr = infraerrors.BadRequest(firstNonEmpty(code, "BAD_REQUEST"), "invalid request")
+			case http.StatusNotFound:
+				appErr = infraerrors.NotFound(firstNonEmpty(code, "NOT_FOUND"), "resource not found")
+			case http.StatusConflict:
+				appErr = infraerrors.Conflict(firstNonEmpty(code, "CONFLICT"), "request conflicts with current resource state")
+			case http.StatusGone:
+				appErr = infraerrors.New(http.StatusGone, firstNonEmpty(code, "GONE"), "resource is no longer available")
+			case http.StatusUnprocessableEntity:
+				appErr = infraerrors.New(http.StatusUnprocessableEntity, firstNonEmpty(code, "UNPROCESSABLE_ENTITY"), "request could not be processed")
+			case http.StatusTooManyRequests:
+				appErr = infraerrors.TooManyRequests("RATE_LIMITED", "too many requests, please retry later")
+			case http.StatusGatewayTimeout:
+				appErr = infraerrors.GatewayTimeout("CDK_UPSTREAM_TIMEOUT", "redemption service timed out, please try again")
+			default:
+				appErr = ErrCDKUpstreamUnavailable
+			}
+		}
+	}
+
+	if len(meta) > 0 {
+		return appErr.WithMetadata(meta)
+	}
+	return appErr
+}
