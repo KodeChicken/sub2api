@@ -418,3 +418,423 @@ func (s *CDKRedeemService) UpdateAdminConfig(ctx context.Context, input UpdateCD
 
 	updates := map[string]string{
 		SettingKeyCDKRedeemEnabled:    strconv.FormatBool(input.Enabled),
+		SettingKeyCDKRedeemAPIBaseURL: baseURL,
+	}
+
+	configured := false
+	masked := ""
+	newKey := strings.TrimSpace(input.APIKey)
+
+	switch {
+	case input.ClearAPIKey:
+		updates[SettingKeyCDKRedeemAPIKeyEncrypted] = ""
+	case newKey != "":
+		if s.encryptor == nil {
+			return nil, ErrSecretEncryptionKeyNotConfigured
+		}
+		encrypted, encErr := s.encryptor.Encrypt(newKey)
+		if encErr != nil {
+			return nil, infraerrors.InternalServer("CDK_SECRET_ENCRYPT_FAILED", "failed to encrypt API key")
+		}
+		updates[SettingKeyCDKRedeemAPIKeyEncrypted] = encrypted
+		configured = true
+		masked = MaskCDKAPIKey(newKey)
+	default:
+		existing, _ := s.settingRepo.GetValue(ctx, SettingKeyCDKRedeemAPIKeyEncrypted)
+		existing = strings.TrimSpace(existing)
+		if existing != "" && s.encryptor != nil {
+			if plain, decErr := s.encryptor.Decrypt(existing); decErr == nil && strings.TrimSpace(plain) != "" {
+				configured = true
+				masked = MaskCDKAPIKey(plain)
+			}
+		}
+	}
+
+	if err := s.settingRepo.SetMultiple(ctx, updates); err != nil {
+		return nil, infraerrors.InternalServer("CDK_CONFIG_SAVE_FAILED", "failed to save CDK redemption configuration")
+	}
+	if s.settingService != nil {
+		s.settingService.InvalidatePublicSettingsCache()
+	}
+
+	return &CDKRedeemAdminConfig{
+		Enabled:          input.Enabled,
+		APIBaseURL:       baseURL,
+		APIKeyConfigured: configured,
+		APIKeyMasked:     masked,
+	}, nil
+}
+
+// TestConnection verifies upstream connectivity via GET /application using override or saved credentials.
+func (s *CDKRedeemService) TestConnection(ctx context.Context, input TestCDKRedeemConnectionInput) (*CDKRedeemTestResult, error) {
+	if s == nil {
+		return nil, ErrCDKRedeemNotConfigured
+	}
+	rawBaseURL := strings.TrimSpace(input.APIBaseURL)
+	apiKey := strings.TrimSpace(input.APIKey)
+
+	if (rawBaseURL == "" || apiKey == "") && s.settingRepo != nil {
+		vals, err := s.settingRepo.GetMultiple(ctx, []string{
+			SettingKeyCDKRedeemAPIBaseURL,
+			SettingKeyCDKRedeemAPIKeyEncrypted,
+		})
+		if err != nil {
+			return nil, infraerrors.InternalServer("CDK_CONFIG_READ_FAILED", "failed to load CDK redemption configuration")
+		}
+		if rawBaseURL == "" {
+			rawBaseURL = strings.TrimSpace(vals[SettingKeyCDKRedeemAPIBaseURL])
+		}
+		if apiKey == "" {
+			encrypted := strings.TrimSpace(vals[SettingKeyCDKRedeemAPIKeyEncrypted])
+			if encrypted != "" && s.encryptor != nil {
+				plain, decErr := s.encryptor.Decrypt(encrypted)
+				if decErr != nil {
+					return nil, ErrCDKRedeemNotConfigured
+				}
+				apiKey = strings.TrimSpace(plain)
+			}
+		}
+	}
+
+	baseURL, err := cdki.NormalizeBaseURL(rawBaseURL, s.allowInsecureLocalForTest)
+	if err != nil {
+		return nil, infraerrors.BadRequest("INVALID_API_BASE_URL", "invalid upstream API base URL")
+	}
+	if apiKey == "" {
+		return nil, ErrCDKRedeemNotConfigured
+	}
+
+	client, err := s.newClient(baseURL, apiKey)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	app, err := client.GetApplication(ctx)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	scopes := app.Scopes
+	if scopes == nil {
+		scopes = []string{}
+	}
+	allowlist := app.IPAllowlist
+	if allowlist == nil {
+		allowlist = []string{}
+	}
+	return &CDKRedeemTestResult{
+		OK:          true,
+		Name:        app.Name,
+		Enabled:     app.Enabled,
+		Scopes:      scopes,
+		RPM:         app.RPM,
+		IPAllowlist: allowlist,
+		ExpiresAt:   app.ExpiresAt,
+	}, nil
+}
+
+// Preview calls POST /redemptions/previews and strips vendor markers.
+func (s *CDKRedeemService) Preview(ctx context.Context, code string) (*CDKPreview, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, infraerrors.BadRequest("INVALID_CODE", "redemption code is required")
+	}
+	resp, err := client.PreviewRedemption(ctx, code)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	return &CDKPreview{
+		RedemptionToken: resp.RedemptionToken,
+		CredentialType:  sanitizeWhiteLabelText(resp.CredentialType),
+		Product:         sanitizeWhiteLabelText(resp.Product),
+		Plan:            sanitizeWhiteLabelText(resp.Plan),
+		PlanID:          sanitizeWhiteLabelText(resp.PlanID),
+		Title:           sanitizeWhiteLabelText(resp.Title),
+		ExpiresAt:       resp.ExpiresAt,
+		RawSummary:      sanitizeRawSummary(resp.RawSummary),
+	}, nil
+}
+
+// Preflight calls POST /redemptions/preflights and strips upstream quote/cost fields.
+func (s *CDKRedeemService) Preflight(ctx context.Context, redemptionToken string, session json.RawMessage) (*CDKPreflight, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	redemptionToken = strings.TrimSpace(redemptionToken)
+	if redemptionToken == "" {
+		return nil, infraerrors.BadRequest("INVALID_REDEMPTION_TOKEN", "redemption token is required")
+	}
+	normalizedSession, err := cdki.NormalizeSessionJSON(session)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	resp, err := client.PreflightRedemption(ctx, redemptionToken, normalizedSession)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	status := strings.ToLower(strings.TrimSpace(resp.Status))
+	if status != "pricing" && status != "ready" {
+		status = "pricing"
+	}
+	return &CDKPreflight{
+		Status:          status,
+		RetryAfter:      resp.RetryAfter,
+		PreflightToken:  resp.PreflightToken,
+		AccountEmail:    resp.AccountEmail,
+		Product:         sanitizeWhiteLabelText(resp.Product),
+		Plan:            sanitizeWhiteLabelText(resp.Plan),
+		BillingRequired: resp.BillingRequired,
+	}, nil
+}
+
+// SubmitRedemption validates idempotency key and tax-free billing state, submits upstream, and signs an order token.
+func (s *CDKRedeemService) SubmitRedemption(ctx context.Context, idempotencyKey string, input SubmitCDKRedemptionInput) (*CDKSubmitRedemptionResult, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	idemKey, err := validateIdempotencyKey(idempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	preflightToken := strings.TrimSpace(input.PreflightToken)
+	if preflightToken == "" {
+		return nil, infraerrors.BadRequest("INVALID_PREFLIGHT_TOKEN", "preflight token is required")
+	}
+	clientRequestID := strings.TrimSpace(input.ClientRequestID)
+	if clientRequestID == "" {
+		return nil, infraerrors.BadRequest("INVALID_CLIENT_REQUEST_ID", "client request id is required")
+	}
+	var billingAddr *cdki.BillingAddress
+	if input.BillingAddress != nil {
+		copied := *input.BillingAddress
+		copied.State = strings.ToUpper(strings.TrimSpace(copied.State))
+		if copied.State != "" {
+			if _, ok := allowedCDKBillingStates[copied.State]; !ok {
+				return nil, infraerrors.BadRequest("INVALID_BILLING_ADDRESS", "billing state must be one of AK, DE, MT, NH, OR")
+			}
+		}
+		billingAddr = &copied
+	}
+	order, err := client.SubmitRedemption(ctx, idemKey, cdki.SubmitRedemptionRequest{
+		PreflightToken:  preflightToken,
+		ClientRequestID: clientRequestID,
+		BillingName:     strings.TrimSpace(input.BillingName),
+		BillingAddress:  billingAddr,
+	})
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	sanitized := sanitizeRedemption(order)
+	orderToken := ""
+	if sanitized != nil && sanitized.ID != "" {
+		orderToken = s.SignOrderToken(sanitized.ID, s.now())
+	}
+	return &CDKSubmitRedemptionResult{
+		Order:      sanitized,
+		OrderToken: orderToken,
+	}, nil
+}
+
+// GetRedemption returns the sanitized redemption order after verifying the order capability token.
+func (s *CDKRedeemService) GetRedemption(ctx context.Context, id, orderToken string) (*CDKRedemptionEnvelope, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireOrderToken(id, orderToken); err != nil {
+		return nil, err
+	}
+	order, err := client.GetRedemption(ctx, id)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	return &CDKRedemptionEnvelope{Order: sanitizeRedemption(order)}, nil
+}
+
+// RefreshAccountSession updates the order's account session after verifying order token and idempotency key.
+func (s *CDKRedeemService) RefreshAccountSession(ctx context.Context, id, orderToken, idempotencyKey string, session json.RawMessage) (*CDKRedemptionEnvelope, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireOrderToken(id, orderToken); err != nil {
+		return nil, err
+	}
+	idemKey, err := validateIdempotencyKey(idempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	normalizedSession, err := cdki.NormalizeSessionJSON(session)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	order, err := client.RefreshAccountSession(ctx, id, idemKey, normalizedSession)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	return &CDKRedemptionEnvelope{Order: sanitizeRedemption(order)}, nil
+}
+
+// CancelRedemption requests cancellation of an order after verifying order token and idempotency key.
+func (s *CDKRedeemService) CancelRedemption(ctx context.Context, id, orderToken, idempotencyKey string) (*CDKRedemptionEnvelope, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireOrderToken(id, orderToken); err != nil {
+		return nil, err
+	}
+	idemKey, err := validateIdempotencyKey(idempotencyKey)
+	if err != nil {
+		return nil, err
+	}
+	order, err := client.CancelRedemption(ctx, id, idemKey)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	return &CDKRedemptionEnvelope{Order: sanitizeRedemption(order)}, nil
+}
+
+// GetInvoice returns whitelisted scalar invoice fields without vendor URLs or pricing.
+func (s *CDKRedeemService) GetInvoice(ctx context.Context, id, orderToken string) (*CDKInvoiceEnvelope, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireOrderToken(id, orderToken); err != nil {
+		return nil, err
+	}
+	inv, err := client.GetInvoice(ctx, id)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	return &CDKInvoiceEnvelope{Invoice: sanitizeInvoice(inv)}, nil
+}
+
+// CreateVerificationSession returns Stripe Elements client credentials for 3DS verification.
+func (s *CDKRedeemService) CreateVerificationSession(ctx context.Context, id, orderToken string) (*SanitizedVerificationSession, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireOrderToken(id, orderToken); err != nil {
+		return nil, err
+	}
+	vs, err := client.CreateVerificationSession(ctx, id)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	return &SanitizedVerificationSession{
+		Provider:       "stripe",
+		PublishableKey: vs.PublishableKey,
+		ClientSecret:   vs.ClientSecret,
+		ExpiresAt:      vs.ExpiresAt,
+	}, nil
+}
+
+// GetVerificationCode returns the verification code, mapping upstream 404 to available=false.
+func (s *CDKRedeemService) GetVerificationCode(ctx context.Context, id, orderToken string) (*CDKVerificationCode, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireOrderToken(id, orderToken); err != nil {
+		return nil, err
+	}
+	vc, found, err := client.GetVerificationCode(ctx, id)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	if !found || vc == nil {
+		return &CDKVerificationCode{Available: false}, nil
+	}
+	return &CDKVerificationCode{
+		Available: true,
+		Code:      vc.Code,
+		ExpiresAt: vc.ExpiresAt,
+	}, nil
+}
+
+// SubmitVerificationResult notifies the upstream that verification completed.
+func (s *CDKRedeemService) SubmitVerificationResult(ctx context.Context, id, orderToken string) (*CDKRedemptionEnvelope, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireOrderToken(id, orderToken); err != nil {
+		return nil, err
+	}
+	order, err := client.SubmitVerificationResult(ctx, id)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	return &CDKRedemptionEnvelope{Order: sanitizeRedemption(order)}, nil
+}
+
+// QueryCode looks up a single code and issues a fresh order token if an order ID is attached.
+func (s *CDKRedeemService) QueryCode(ctx context.Context, code string) (*CDKCodeQueryResult, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return nil, infraerrors.BadRequest("INVALID_CODE", "redemption code is required")
+	}
+	lookup, err := client.QueryCode(ctx, code)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	sanitizedOrder := sanitizeRedemption(lookup.Order)
+	orderToken := ""
+	if sanitizedOrder != nil && sanitizedOrder.ID != "" {
+		orderToken = s.SignOrderToken(sanitizedOrder.ID, s.now())
+	}
+	return &CDKCodeQueryResult{
+		Lookup: &SanitizedCodeLookup{
+			CDKCode:          lookup.CDKCode,
+			Status:           sanitizeWhiteLabelText(lookup.Status),
+			Used:             lookup.Used,
+			UsedAt:           lookup.UsedAt,
+			Product:          sanitizeWhiteLabelText(lookup.Product),
+			Plan:             sanitizeWhiteLabelText(lookup.Plan),
+			PlanID:           sanitizeWhiteLabelText(lookup.PlanID),
+			AccountEmail:     lookup.AccountEmail,
+			CanResubmit:      lookup.CanResubmit,
+			CanUpdateSession: lookup.CanUpdateSession,
+			Order:            sanitizedOrder,
+		},
+		OrderToken: orderToken,
+	}, nil
+}
+
+// BatchQueryCodes looks up 1..100 codes and strips raw upstream messages.
+func (s *CDKRedeemService) BatchQueryCodes(ctx context.Context, codes []string) (*SanitizedBatchCodeLookup, error) {
+	client, err := s.activeClient(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(codes) == 0 || len(codes) > cdki.MaxBatchQueryCodes {
+		return nil, infraerrors.BadRequest("INVALID_BATCH_SIZE", "batch query must contain between 1 and 100 codes")
+	}
+	resp, err := client.BatchQueryCodes(ctx, codes)
+	if err != nil {
+		return nil, mapCDKIError(err)
+	}
+	results := make([]SanitizedBatchCodeResult, 0, len(resp.Results))
+	for _, item := range resp.Results {
+		msgCode := firstNonEmpty(
+			sanitizeErrorCode(item.MessageCode),
+			sanitizeErrorCode(item.ErrorCode),
+			sanitizeErrorCode(item.Code),
+			sanitizeErrorCode(item.Message),
+		)
+		results = append(results, SanitizedBatchCodeResult{
+			CDKCode:      item.CDKCode,
+			Status:       sanitizeWhiteLabelText(item.Status),
+			Used:         item.Used,
+			UsedAt:       item.UsedAt,
