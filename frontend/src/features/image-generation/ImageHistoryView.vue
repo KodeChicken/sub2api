@@ -32,17 +32,20 @@
 
     <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
       <article
-        v-for="record in filteredRecords"
+        v-for="record in visibleRecords"
         :key="record.id"
         class="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm dark:border-dark-700 dark:bg-dark-800"
       >
-        <button type="button" class="relative block aspect-square w-full bg-gray-100 dark:bg-dark-900" @click="previewRecord = record">
+        <button type="button" class="relative block aspect-square w-full bg-gray-100 dark:bg-dark-900" @click="openPreview(record)">
           <img
-            v-if="record.images[0]"
+            v-if="displayURL(record, 0)"
             :src="displayURL(record, 0)"
             :alt="record.prompt"
             class="h-full w-full object-contain"
           />
+          <div v-else-if="record.images[0]" class="grid h-full w-full place-items-center">
+            <LoadingSpinner />
+          </div>
           <span v-if="record.status && record.status !== 'completed'" class="absolute inset-x-3 bottom-3 rounded-md bg-black/70 px-2 py-1 text-xs text-white">{{ statusLabel(record.status) }}</span>
         </button>
         <div class="space-y-3 p-4">
@@ -68,6 +71,12 @@
       </article>
     </div>
 
+    <div v-if="!loading && filteredRecords.length > visibleRecords.length" class="flex justify-center pt-2">
+      <button type="button" class="btn btn-secondary" @click="visibleLimit += PAGE_SIZE">
+        加载更多（剩余 {{ filteredRecords.length - visibleRecords.length }} 条）
+      </button>
+    </div>
+
     <div v-if="previewRecord" class="fixed inset-0 z-[100000000] grid place-items-center bg-black/70 p-4" @click.self="previewRecord = null">
       <section class="max-h-[92vh] w-full max-w-5xl overflow-hidden rounded-lg bg-white shadow-2xl dark:bg-dark-900">
         <header class="flex items-center justify-between border-b border-gray-200 px-4 py-3 dark:border-dark-700">
@@ -88,7 +97,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/components/icons/Icon.vue'
@@ -97,8 +106,10 @@ import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import Select from '@/components/common/Select.vue'
 import { useAppStore } from '@/stores'
-import { deleteImageHistory, displayImageURL, listImageHistory, saveImageSessionDraft } from './history'
+import { deleteImageHistory, displayImageURL, hydrateImageHistoryRecord, isSessionAssetURL, listImageHistory, saveImageSessionDraft } from './history'
 import type { ImageGenerationHistoryRecord } from './types'
+
+const PAGE_SIZE = 24
 
 const router = useRouter()
 const appStore = useAppStore()
@@ -112,8 +123,11 @@ const statusFilter = ref('')
 const dateFrom = ref('')
 const dateTo = ref('')
 const sizeFilter = ref('')
+const visibleLimit = ref(PAGE_SIZE)
 const previewRecord = ref<ImageGenerationHistoryRecord | null>(null)
 const objectURLs = new Map<string, string>()
+const hydratingIds = new Set<string>()
+let isUnmounted = false
 
 const filteredRecords = computed(() => {
   const query = search.value.trim().toLowerCase()
@@ -128,11 +142,47 @@ const filteredRecords = computed(() => {
     return true
   })
 })
+const visibleRecords = computed(() => filteredRecords.value.slice(0, visibleLimit.value))
 const modelFilterOptions = computed(() => [{ value: '', label: '全部模型' }, ...unique(records.value.map(item => item.model)).map(value => ({ value, label: value }))])
 const keyFilterOptions = computed(() => [{ value: '', label: '全部 API 密钥' }, ...Array.from(new Map(records.value.map(item => [String(item.apiKeyId), item.apiKeyName]))).map(([value, label]) => ({ value, label }))])
 const statusFilterOptions = [
   { value: '', label: '全部状态' }, { value: 'completed', label: '已完成' }, { value: 'failed', label: '失败' }, { value: 'cancelled', label: '已取消' },
 ]
+
+function needsHydration(record: ImageGenerationHistoryRecord): boolean {
+  if (record.images.some(image => isSessionAssetURL(image.url) && !image.blob)) return true
+  if (record.referenceImages?.some(reference => isSessionAssetURL(reference.assetUrl) && !reference.blob)) return true
+  if (record.maskImage && isSessionAssetURL(record.maskImage.assetUrl) && !record.maskImage.blob) return true
+  if (record.referenceImage && isSessionAssetURL(record.referenceImage.assetUrl) && !record.referenceImage.blob) return true
+  return false
+}
+
+function hydrateVisibleRecords(items: ImageGenerationHistoryRecord[]) {
+  for (const record of items) {
+    if (!needsHydration(record) || hydratingIds.has(record.id)) continue
+    hydratingIds.add(record.id)
+    void hydrateImageHistoryRecord(record)
+      .then((hydrated) => {
+        if (isUnmounted) return
+        records.value = records.value.map(item => item.id === hydrated.id ? hydrated : item)
+        if (previewRecord.value?.id === hydrated.id) previewRecord.value = hydrated
+        for (const [key, url] of objectURLs) {
+          if (key.startsWith(`${hydrated.id}:`) && !url.startsWith('blob:')) objectURLs.delete(key)
+        }
+      })
+      .catch((error) => {
+        console.warn('[ImageHistory] Failed to hydrate record assets', record.id, error)
+      })
+      .finally(() => {
+        hydratingIds.delete(record.id)
+      })
+  }
+}
+
+watch([search, modelFilter, keyFilter, statusFilter, dateFrom, dateTo, sizeFilter], () => {
+  visibleLimit.value = PAGE_SIZE
+})
+watch(visibleRecords, hydrateVisibleRecords, { immediate: true })
 
 async function loadHistory() {
   loading.value = true
@@ -148,9 +198,23 @@ async function loadHistory() {
 function displayURL(record: ImageGenerationHistoryRecord, index: number) {
   const image = record.images[index]
   if (!image) return ''
+  if (!image.blob && isSessionAssetURL(image.url)) return ''
   const key = `${record.id}:${index}`
   if (!objectURLs.has(key)) objectURLs.set(key, displayImageURL(image))
   return objectURLs.get(key) || image.url
+}
+
+async function openPreview(record: ImageGenerationHistoryRecord) {
+  previewRecord.value = record
+  if (!needsHydration(record)) return
+  try {
+    const hydrated = await hydrateImageHistoryRecord(record)
+    if (isUnmounted) return
+    records.value = records.value.map(item => item.id === hydrated.id ? hydrated : item)
+    if (previewRecord.value?.id === hydrated.id) previewRecord.value = hydrated
+  } catch (error) {
+    console.warn('[ImageHistory] Failed to hydrate preview record', record.id, error)
+  }
 }
 
 async function remove(id: string) {
@@ -164,20 +228,26 @@ async function remove(id: string) {
 }
 
 async function reuse(record: ImageGenerationHistoryRecord) {
-  const sessionId = localStorage.getItem('image-generation-active-session') || record.sessionId
-  const references = record.referenceImages || (record.referenceImage ? [{ id: `${record.id}:legacy`, ...record.referenceImage }] : [])
+  const hydrated = needsHydration(record) ? await hydrateImageHistoryRecord(record) : record
+  const sessionId = localStorage.getItem('image-generation-active-session') || hydrated.sessionId
+  const crossSession = sessionId !== hydrated.sessionId
+  const rawReferences = hydrated.referenceImages || (hydrated.referenceImage ? [{ id: `${hydrated.id}:legacy`, ...hydrated.referenceImage }] : [])
+  const references = rawReferences.map(reference => crossSession && reference.blob ? { ...reference, assetUrl: undefined } : reference)
+  const maskImage = hydrated.maskImage
+    ? (crossSession && hydrated.maskImage.blob ? { ...hydrated.maskImage, assetUrl: undefined } : hydrated.maskImage)
+    : undefined
   await saveImageSessionDraft({
     sessionId,
-    prompt: record.prompt,
+    prompt: hydrated.prompt,
     referenceImages: references,
-    maskImage: record.maskImage,
+    maskImage,
     updatedAt: Date.now(),
   })
-  sessionStorage.setItem('image-generation-draft-prompt', record.prompt)
-  sessionStorage.setItem('image-generation-draft-model', record.model)
-  sessionStorage.setItem('image-generation-draft-size', record.size)
-  sessionStorage.setItem('image-generation-draft-quality', record.quality)
-  sessionStorage.setItem('image-generation-draft-count', String(record.outputCount))
+  sessionStorage.setItem('image-generation-draft-prompt', hydrated.prompt)
+  sessionStorage.setItem('image-generation-draft-model', hydrated.model)
+  sessionStorage.setItem('image-generation-draft-size', hydrated.size)
+  sessionStorage.setItem('image-generation-draft-quality', hydrated.quality)
+  sessionStorage.setItem('image-generation-draft-count', String(hydrated.outputCount))
   void router.push('/image-generation/create')
 }
 
@@ -195,13 +265,15 @@ function downloadRecord(record: ImageGenerationHistoryRecord) { void downloadAll
 
 async function downloadAll(items: ImageGenerationHistoryRecord[]) {
   for (const record of items) {
-    for (let index = 0; index < record.images.length; index += 1) {
-      const image = record.images[index]
+    const hydrated = needsHydration(record) ? await hydrateImageHistoryRecord(record) : record
+    for (let index = 0; index < hydrated.images.length; index += 1) {
+      const image = hydrated.images[index]
+      if (!image.blob && isSessionAssetURL(image.url)) continue
       const url = image.blob ? URL.createObjectURL(image.blob) : image.url
       const extension = image.mimeType.includes('jpeg') ? 'jpg' : image.mimeType.includes('webp') ? 'webp' : 'png'
       const link = window.document.createElement('a')
       link.href = url
-      link.download = `sub2api-${record.model.replace(/[^a-z0-9.-]+/gi, '-')}-${record.createdAt}-${index + 1}.${extension}`
+      link.download = `sub2api-${hydrated.model.replace(/[^a-z0-9.-]+/gi, '-')}-${hydrated.createdAt}-${index + 1}.${extension}`
       link.click()
       if (image.blob) setTimeout(() => URL.revokeObjectURL(url), 1000)
       await new Promise(resolve => setTimeout(resolve, 120))
@@ -215,6 +287,7 @@ function formatDate(value: number) {
 
 onMounted(loadHistory)
 onBeforeUnmount(() => {
+  isUnmounted = true
   for (const url of objectURLs.values()) {
     if (url.startsWith('blob:')) URL.revokeObjectURL(url)
   }
