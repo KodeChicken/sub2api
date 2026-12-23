@@ -191,6 +191,16 @@ const routes: RouteRecordRaw[] = [
       titleKey: 'modelPlaza.title'
     }
   },
+  {
+    path: '/cdk-redeem',
+    name: 'CDKRedeem',
+    component: () => import('@/features/cdk-redeem/CDKRedeemView.vue'),
+    meta: {
+      requiresAuth: false,
+      title: 'CDK Redeem',
+      titleKey: 'cdkRedeem.pageTitle'
+    }
+  },
 
   // ==================== User Routes ====================
   {
