@@ -5,9 +5,11 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 // NewJWTAuthMiddleware 创建 JWT 认证中间件
@@ -74,6 +76,13 @@ func jwtAuth(
 			if errors.Is(err, service.ErrUserNotFound) {
 				AbortWithError(c, 401, "USER_NOT_FOUND", "User not found")
 			} else {
+				logger.FromContext(c.Request.Context()).Error("jwt_auth.load_user_failed",
+					zap.String("component", "middleware.jwt_auth"),
+					zap.Int64("user_id", claims.UserID),
+					zap.String("method", c.Request.Method),
+					zap.String("path", c.Request.URL.Path),
+					zap.Error(err),
+				)
 				AbortWithError(c, 500, "INTERNAL_ERROR", "Failed to load user")
 			}
 			return

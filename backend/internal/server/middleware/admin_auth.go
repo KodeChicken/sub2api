@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 // NewAdminAuthMiddleware 创建管理员认证中间件
@@ -137,6 +139,12 @@ func validateAdminAPIKey(
 ) bool {
 	storedKey, err := settingService.GetAdminAPIKey(c.Request.Context())
 	if err != nil {
+		logger.FromContext(c.Request.Context()).Error("admin_auth.get_admin_api_key_failed",
+			zap.String("component", "middleware.admin_auth"),
+			zap.String("method", c.Request.Method),
+			zap.String("path", c.Request.URL.Path),
+			zap.Error(err),
+		)
 		AbortWithError(c, 500, "INTERNAL_ERROR", "Internal server error")
 		return false
 	}
@@ -150,6 +158,12 @@ func validateAdminAPIKey(
 	// 获取真实的管理员用户
 	admin, err := userService.GetFirstAdmin(c.Request.Context())
 	if err != nil {
+		logger.FromContext(c.Request.Context()).Error("admin_auth.get_first_admin_failed",
+			zap.String("component", "middleware.admin_auth"),
+			zap.String("method", c.Request.Method),
+			zap.String("path", c.Request.URL.Path),
+			zap.Error(err),
+		)
 		AbortWithError(c, 500, "INTERNAL_ERROR", "No admin user found")
 		return false
 	}
@@ -190,6 +204,13 @@ func validateJWTForAdmin(
 		if errors.Is(err, service.ErrUserNotFound) {
 			AbortWithError(c, 401, "USER_NOT_FOUND", "User not found")
 		} else {
+			logger.FromContext(c.Request.Context()).Error("admin_auth.load_user_failed",
+				zap.String("component", "middleware.admin_auth"),
+				zap.Int64("user_id", claims.UserID),
+				zap.String("method", c.Request.Method),
+				zap.String("path", c.Request.URL.Path),
+				zap.Error(err),
+			)
 			AbortWithError(c, 500, "INTERNAL_ERROR", "Failed to load user")
 		}
 		return false

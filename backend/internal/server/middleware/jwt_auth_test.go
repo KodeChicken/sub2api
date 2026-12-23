@@ -240,14 +240,15 @@ func TestJWTAuth_UserLookupErrors(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, tc := range []struct {
-		name   string
-		err    error
-		status int
-		code   string
+		name      string
+		err       error
+		status    int
+		code      string
+		expectLog bool
 	}{
-		{"missing user", service.ErrUserNotFound, http.StatusUnauthorized, "USER_NOT_FOUND"},
-		{"database timeout", context.DeadlineExceeded, http.StatusInternalServerError, "INTERNAL_ERROR"},
-		{"database failure", errors.New("database unavailable"), http.StatusInternalServerError, "INTERNAL_ERROR"},
+		{"missing user", service.ErrUserNotFound, http.StatusUnauthorized, "USER_NOT_FOUND", false},
+		{"database timeout", context.DeadlineExceeded, http.StatusInternalServerError, "INTERNAL_ERROR", true},
+		{"database failure", errors.New("database unavailable"), http.StatusInternalServerError, "INTERNAL_ERROR", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			userRepo := &stubUserRepo{getByID: func(context.Context, int64) (*service.User, error) {
@@ -258,12 +259,14 @@ func TestJWTAuth_UserLookupErrors(t *testing.T) {
 				name      string
 				handler   gin.HandlerFunc
 				websocket bool
+				wantMsg   string
 			}{
-				{"user", gin.HandlerFunc(NewJWTAuthMiddleware(authSvc, userSvc, nil, nil)), false},
-				{"admin", gin.HandlerFunc(NewAdminAuthMiddleware(authSvc, userSvc, nil, nil)), false},
-				{"admin websocket", gin.HandlerFunc(NewAdminAuthMiddleware(authSvc, userSvc, nil, nil)), true},
+				{"user", gin.HandlerFunc(NewJWTAuthMiddleware(authSvc, userSvc, nil, nil)), false, "jwt_auth.load_user_failed"},
+				{"admin", gin.HandlerFunc(NewAdminAuthMiddleware(authSvc, userSvc, nil, nil)), false, "admin_auth.load_user_failed"},
+				{"admin websocket", gin.HandlerFunc(NewAdminAuthMiddleware(authSvc, userSvc, nil, nil)), true, "admin_auth.load_user_failed"},
 			} {
 				t.Run(route.name, func(t *testing.T) {
+					sink := initMiddlewareTestLogger(t)
 					called := false
 					router := gin.New()
 					router.Use(route.handler)
@@ -287,6 +290,21 @@ func TestJWTAuth_UserLookupErrors(t *testing.T) {
 					require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 					require.Equal(t, tc.code, body.Code)
 					require.False(t, called)
+
+					events := sink.list()
+					if tc.expectLog {
+						require.NotEmpty(t, events)
+						found := false
+						for _, ev := range events {
+							if ev.Level == "error" && ev.Message == route.wantMsg {
+								found = true
+								break
+							}
+						}
+						require.True(t, found, "expected error log %q, got %+v", route.wantMsg, events)
+					} else {
+						require.Empty(t, events)
+					}
 				})
 			}
 		})
