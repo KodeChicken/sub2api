@@ -81,7 +81,7 @@
             </button>
           </div>
         </div>
-        <p v-if="filteredSessions.length === 0" class="px-3 py-8 text-center text-xs text-gray-400">
+        <p v-if="!loadingSessions && filteredSessions.length === 0" class="px-3 py-8 text-center text-xs text-gray-400">
           {{ t('imageGeneration.sessions.noMatch') }}
         </p>
       </div>
@@ -103,7 +103,10 @@
           <div data-testid="user-message" class="ml-auto w-fit max-w-full space-y-3 break-words rounded-lg border border-gray-200 bg-gray-100 p-3 text-sm leading-6 text-gray-900 dark:border-dark-600 dark:bg-dark-800 dark:text-gray-100 sm:max-w-2xl">
             <div v-if="recordReferenceImages(record).length" class="flex flex-wrap gap-2">
               <button v-for="(reference, index) in recordReferenceImages(record)" :key="reference.id || index" type="button" class="w-40 overflow-hidden rounded-md border border-gray-200 bg-white text-left dark:border-dark-600 dark:bg-dark-900" @click="openReferencePreview(record, index)">
-                <img :src="displayReferenceURL(record, index)" :alt="t('imageGeneration.create.referenceImage', { name: reference.name })" class="h-40 w-full object-contain" />
+                <img v-if="displayReferenceURL(record, index)" :src="displayReferenceURL(record, index)" :alt="t('imageGeneration.create.referenceImage', { name: reference.name })" class="h-40 w-full object-contain" />
+                <div v-else class="grid h-40 w-full place-items-center bg-gray-100 dark:bg-dark-800">
+                  <LoadingSpinner />
+                </div>
                 <span class="block truncate px-2.5 py-1.5 text-xs text-gray-600 dark:text-gray-300">{{ reference.name }}</span>
               </button>
             </div>
@@ -130,7 +133,8 @@
               class="group relative grid min-h-64 place-items-center overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-900"
               @click="openPreview(record, index)"
             >
-              <img :src="displayURL(record, index)" :alt="record.prompt" class="max-h-[520px] w-full object-contain" />
+              <img v-if="displayURL(record, index)" :src="displayURL(record, index)" :alt="record.prompt" class="max-h-[520px] w-full object-contain" />
+              <LoadingSpinner v-else />
               <span class="absolute bottom-3 right-3 rounded-md bg-black/65 px-2 py-1 text-xs text-white opacity-0 transition-opacity group-hover:opacity-100">{{ t('imageGeneration.create.preview') }}</span>
             </button>
           </div>
@@ -290,9 +294,12 @@ import {
   deleteImageSessionDraft,
   displayImageURL,
 	getImageHistory,
+  hydrateImageHistoryRecord,
+  isSessionAssetURL,
   listImageHistory,
   loadImageSessions,
   loadImageSessionDraft,
+  readImageAsset,
   saveImageHistory,
   saveImageSessionDraft,
   saveImageSessions,
@@ -345,7 +352,8 @@ const parameterValues = reactive<Record<string, ImageGenerationParameterValue>>(
 const size = computed({ get: () => String(parameterValues.size || '1024x1024'), set: value => { parameterValues.size = value } })
 const quality = computed({ get: () => String(parameterValues.quality || 'auto'), set: value => { parameterValues.quality = value } })
 const outputCount = computed({ get: () => Number(parameterValues.n || 1), set: value => { parameterValues.n = value } })
-const loadingKeys = ref(false)
+const loadingKeys = ref(true)
+const loadingSessions = ref(true)
 const loadingModels = ref(false)
 const generating = ref(false)
 const cancelRequested = ref(false)
@@ -369,6 +377,8 @@ const history = ref<ImageGenerationHistoryRecord[]>([])
 const continuationParentId = ref('')
 const branchSelections = reactive<Record<string, string>>(loadBranchSelections())
 const objectURLs = new Map<string, string>()
+const hydratingRecordIds = new Set<string>()
+let isUnmounted = false
 const preview = ref<{ url: string; prompt: string } | null>(null)
 const generationPreferences = loadImageGenerationPreferences()
 let pollController: AbortController | null = null
@@ -887,6 +897,7 @@ function clearReferences() {
 function displayURL(record: ImageGenerationHistoryRecord, index: number) {
   const image = record.images[index]
   if (!image) return ''
+  if (!image.blob && isSessionAssetURL(image.url)) return ''
   const key = `${record.id}:${index}`
   if (!objectURLs.has(key)) objectURLs.set(key, displayImageURL(image))
   return objectURLs.get(key) || image.url
@@ -899,10 +910,39 @@ function recordReferenceImages(record: ImageGenerationHistoryRecord): ImageGener
 
 function displayReferenceURL(record: ImageGenerationHistoryRecord, index: number) {
   const reference = recordReferenceImages(record)[index]
-  if (!reference) return ''
+  if (!reference?.blob) return ''
   const key = `${record.id}:reference:${index}`
   if (!objectURLs.has(key)) objectURLs.set(key, URL.createObjectURL(reference.blob))
   return objectURLs.get(key) || ''
+}
+
+function needsRecordHydration(record: ImageGenerationHistoryRecord): boolean {
+  if (record.images.some(image => isSessionAssetURL(image.url) && !image.blob)) return true
+  if (record.referenceImages?.some(reference => isSessionAssetURL(reference.assetUrl) && !reference.blob)) return true
+  if (record.maskImage && isSessionAssetURL(record.maskImage.assetUrl) && !record.maskImage.blob) return true
+  if (record.referenceImage && isSessionAssetURL(record.referenceImage.assetUrl) && !record.referenceImage.blob) return true
+  return false
+}
+
+async function hydrateRecordsLazily(records: ImageGenerationHistoryRecord[]) {
+  const targets = [...records].reverse().filter(record => needsRecordHydration(record) && !hydratingRecordIds.has(record.id))
+  for (const record of targets) {
+    hydratingRecordIds.add(record.id)
+    void hydrateImageHistoryRecord(record)
+      .then((hydrated) => {
+        if (isUnmounted) return
+        history.value = history.value.map(item => item.id === hydrated.id ? hydrated : item)
+        for (const [key, url] of objectURLs) {
+          if (key.startsWith(`${hydrated.id}:`) && !url.startsWith('blob:')) objectURLs.delete(key)
+        }
+      })
+      .catch((error) => {
+        console.warn('[ImageGeneration] Failed to hydrate record assets', record.id, error)
+      })
+      .finally(() => {
+        hydratingRecordIds.delete(record.id)
+      })
+  }
 }
 
 function openPreview(record: ImageGenerationHistoryRecord, index: number) {
@@ -926,22 +966,25 @@ function revokeRecordURLs(record: ImageGenerationHistoryRecord) {
   }
 }
 
-function restoreRecord(record: ImageGenerationHistoryRecord) {
-  prompt.value = record.prompt
-  model.value = record.model
-  selectedTemplateId.value = record.templateId && promptTemplates.value.some(item => item.id === record.templateId)
-    ? record.templateId
+async function restoreRecord(record: ImageGenerationHistoryRecord) {
+  const target = needsRecordHydration(record) ? await hydrateImageHistoryRecord(record) : record
+  prompt.value = target.prompt
+  model.value = target.model
+  selectedTemplateId.value = target.templateId && promptTemplates.value.some(item => item.id === target.templateId)
+    ? target.templateId
     : ''
-  Object.assign(parameterValues, record.parameters || { size: record.size, quality: record.quality, n: record.outputCount })
+  Object.assign(parameterValues, target.parameters || { size: target.size, quality: target.quality, n: target.outputCount })
   alignSizeToAspectRatio()
   clearReferences()
-  referenceDrafts.value = recordReferenceImages(record).map(reference => ({
-    id: crypto.randomUUID(),
-    file: new File([reference.blob], reference.name, { type: reference.mimeType }),
-    url: URL.createObjectURL(reference.blob),
-		sourceRecordId: reference.sourceRecordId,
-  }))
-  maskDraft.value = record.maskImage || null
+  referenceDrafts.value = recordReferenceImages(target)
+    .filter(reference => Boolean(reference.blob))
+    .map(reference => ({
+      id: crypto.randomUUID(),
+      file: new File([reference.blob], reference.name, { type: reference.mimeType }),
+      url: URL.createObjectURL(reference.blob),
+      sourceRecordId: reference.sourceRecordId,
+    }))
+  maskDraft.value = target.maskImage || null
   scheduleDraftSave()
 }
 
@@ -967,7 +1010,7 @@ async function continueFrom(record: ImageGenerationHistoryRecord) {
 }
 
 async function regenerateRecord(record: ImageGenerationHistoryRecord) {
-  restoreRecord(record)
+  await restoreRecord(record)
   continuationParentId.value = record.parentId || ''
   await nextTick()
   await generate()
@@ -1115,7 +1158,7 @@ async function fetchImageBlob(url: string) {
 async function referenceDraftFromRecord(record: ImageGenerationHistoryRecord): Promise<ReferenceDraft> {
   const image = record.images[0]
   if (!image) throw new Error('Generated image is unavailable')
-  const blob = image.blob || await fetchImageBlob(image.url)
+  const blob = image.blob || (isSessionAssetURL(image.url) ? await readImageAsset(image.url) : await fetchImageBlob(image.url))
   const extension = blob.type.includes('jpeg') ? 'jpg' : blob.type.includes('webp') ? 'webp' : 'png'
   const file = new File([blob], `continuation-${record.id}.${extension}`, { type: blob.type || image.mimeType || 'image/png' })
   return { id: crypto.randomUUID(), file, url: URL.createObjectURL(file), sourceRecordId: record.id }
@@ -1280,6 +1323,9 @@ watch(model, (value) => {
 }, { flush: 'sync' })
 watch(parameterValues, saveCurrentModelSettings, { deep: true })
 watch(prompt, scheduleDraftSave)
+watch(activeRecords, (records) => {
+  void hydrateRecordsLazily(records)
+}, { immediate: true })
 watch(activeSessionId, async (value, previous) => {
   if (previous && sessions.value.some(session => session.id === previous)) await persistDraft(previous)
   if (value) localStorage.setItem(ACTIVE_SESSION_STORAGE, value)
@@ -1307,12 +1353,14 @@ onMounted(async () => {
   sessionStorage.removeItem('image-generation-draft-size')
   sessionStorage.removeItem('image-generation-draft-quality')
   sessionStorage.removeItem('image-generation-draft-count')
-  try {
-    await loadServerState()
-  } catch (error) {
-    appStore.showError(errorMessage(error, t('imageGeneration.messages.historyLoadFailed')))
-  }
-  await loadKeys()
+  await Promise.all([
+    loadKeys(),
+    loadServerState().catch((error) => {
+      appStore.showError(errorMessage(error, t('imageGeneration.messages.historyLoadFailed')))
+    }).finally(() => {
+      loadingSessions.value = false
+    }),
+  ])
 	resumePendingTasks()
 	if (draftPrompt) prompt.value = draftPrompt
   if (promptTemplates.value.some(item => item.id === draftTemplateId)) selectedTemplateId.value = draftTemplateId
@@ -1320,6 +1368,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   pollController?.abort()
 	pendingControllers.forEach(controller => controller.abort())
 	stopElapsedTimer()

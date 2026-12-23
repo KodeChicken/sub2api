@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
 	submitAsyncGeneration: vi.fn(),
 	getTask: vi.fn(),
 	getHistory: vi.fn(),
+  hydrateRecord: vi.fn(),
+  readAsset: vi.fn(),
   streamGeneration: vi.fn(),
   cancelGeneration: vi.fn(),
   cacheImages: vi.fn(),
@@ -59,6 +61,8 @@ vi.mock('./history', () => ({
 	deleteImageSession: mocks.deleteSession,
   deleteImageSessionDraft: mocks.deleteDraft,
   displayImageURL: vi.fn((image: { url: string }) => image.url),
+  hydrateImageHistoryRecord: mocks.hydrateRecord,
+  isSessionAssetURL: (url?: string) => Boolean(url && url.startsWith('/api/v1/image-sessions/assets/')),
   listImageHistory: mocks.listHistory,
 	getImageHistory: mocks.getHistory,
   loadImageSessions: mocks.loadSessions,
@@ -66,6 +70,7 @@ vi.mock('./history', () => ({
 	listLocalImageHistory: vi.fn().mockResolvedValue([]),
 	loadLocalImageSessionDraft: vi.fn(),
   loadImageSessionDraft: mocks.loadDraft,
+  readImageAsset: mocks.readAsset,
   saveImageHistory: mocks.saveHistory,
   saveImageSessionDraft: mocks.saveDraft,
   saveImageSessions: mocks.saveSessions,
@@ -95,6 +100,8 @@ describe('ImageGenerationView clipboard images', () => {
     mocks.cancelGeneration.mockResolvedValue({ status: 'cancelled' })
 		mocks.submitAsyncGeneration.mockRejectedValue({ status: 404 })
 		mocks.getHistory.mockResolvedValue(undefined)
+    mocks.hydrateRecord.mockImplementation(async (record: unknown) => record)
+    mocks.readAsset.mockResolvedValue(new Blob(['img'], { type: 'image/png' }))
     mocks.streamGeneration.mockImplementation(async (key, input, _onEvent, signal) => {
       const submission = await mocks.submitGeneration(key, input, signal)
       return submission.mode === 'sync' ? submission.result : submission.task.result
@@ -468,4 +475,92 @@ describe('ImageGenerationView clipboard images', () => {
 		expect(mocks.saveHistory).toHaveBeenCalledTimes(1)
 		wrapper.unmount()
 	})
+
+  it('loads API keys in parallel with slow server state and does not flash noKey while loading', async () => {
+    let resolveSessions: ((value: Array<{ id: string; title: string; createdAt: number; updatedAt: number }>) => void) | undefined
+    mocks.loadSessions.mockReturnValue(new Promise((resolve) => { resolveSessions = resolve }))
+    let resolveKeys: ((value: { items: Array<Record<string, unknown>> }) => void) | undefined
+    mocks.loadKeys.mockReturnValue(new Promise((resolve) => { resolveKeys = resolve }))
+    mocks.listModels.mockResolvedValue([{ id: 'gpt-image-2' }])
+
+    const wrapper = mount(ImageGenerationView, {
+      global: { stubs: { Icon: true, RouterLink: true } },
+    })
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).not.toContain('imageGeneration.form.noKey')
+    expect(wrapper.text()).not.toContain('imageGeneration.sessions.noMatch')
+    expect(mocks.loadKeys).toHaveBeenCalledTimes(1)
+
+    resolveKeys?.({
+      items: [{
+        id: 7,
+        name: 'Image key',
+        key: 'sk-parallel',
+        status: 'active',
+        group: { name: 'Image group', platform: 'openai', allow_image_generation: true },
+      }],
+    })
+    await flushPromises()
+
+    expect(mocks.listModels).toHaveBeenCalledWith('sk-parallel')
+    expect(wrapper.text()).not.toContain('imageGeneration.form.noKey')
+
+    resolveSessions?.([{ id: 'session-1', title: 'Session 1', createdAt: 1, updatedAt: 1 }])
+    await flushPromises()
+    wrapper.unmount()
+  })
+
+  it('lazily hydrates only the active session records', async () => {
+    mocks.loadSessions.mockReturnValue([
+      { id: 'session-1', title: 'Active session', createdAt: 2, updatedAt: 2, sortOrder: 2 },
+      { id: 'session-2', title: 'Inactive session', createdAt: 1, updatedAt: 1, sortOrder: 1 },
+    ])
+    mocks.listHistory.mockResolvedValue([
+      {
+        id: 'record-active',
+        sessionId: 'session-1',
+        taskId: '',
+        prompt: 'Active prompt',
+        status: 'completed',
+        model: 'gpt-image-2',
+        size: '1024x1024',
+        quality: 'auto',
+        outputCount: 1,
+        apiKeyId: 1,
+        apiKeyName: 'Key',
+        createdAt: 2,
+        images: [{ url: '/api/v1/image-sessions/assets/active-1', mimeType: 'image/png' }],
+      },
+      {
+        id: 'record-inactive',
+        sessionId: 'session-2',
+        taskId: '',
+        prompt: 'Inactive prompt',
+        status: 'completed',
+        model: 'gpt-image-2',
+        size: '1024x1024',
+        quality: 'auto',
+        outputCount: 1,
+        apiKeyId: 1,
+        apiKeyName: 'Key',
+        createdAt: 1,
+        images: [{ url: '/api/v1/image-sessions/assets/inactive-1', mimeType: 'image/png' }],
+      },
+    ])
+    mocks.hydrateRecord.mockImplementation(async (record: { images: Array<{ url: string; mimeType: string }> }) => ({
+      ...record,
+      images: record.images.map(image => ({ ...image, blob: new Blob(['png'], { type: 'image/png' }) })),
+    }))
+
+    const wrapper = mount(ImageGenerationView, {
+      global: { stubs: { Icon: true, RouterLink: true } },
+    })
+    await flushPromises()
+
+    expect(mocks.hydrateRecord).toHaveBeenCalledTimes(1)
+    expect(mocks.hydrateRecord).toHaveBeenCalledWith(expect.objectContaining({ id: 'record-active' }))
+    expect(mocks.hydrateRecord).not.toHaveBeenCalledWith(expect.objectContaining({ id: 'record-inactive' }))
+    wrapper.unmount()
+  })
 })
