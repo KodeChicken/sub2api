@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -148,6 +149,95 @@ func TestImageSessionAssetsAreScopedToUser(t *testing.T) {
 	imageSessionTestRouter(h, 42).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/sessions/assets/f23e3aeb-e1db-4cc8-a34e-761107d2cf6f", nil))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("status = %d", w.Code)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImageSessionReadAssetLogsDBErrorAndReturns500(t *testing.T) {
+	sink, cleanup := captureHandlerStructuredLog(t)
+	defer cleanup()
+
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h := NewImageSessionHandler(db, &config.Config{})
+	assetID := "f23e3aeb-e1db-4cc8-a34e-761107d2cf6f"
+	mock.ExpectQuery("SELECT path,mime_type FROM image_generation_assets").
+		WithArgs(assetID, int64(42)).
+		WillReturnError(errors.New("pq: sorry, too many clients already"))
+
+	w := httptest.NewRecorder()
+	imageSessionTestRouter(h, 42).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/sessions/assets/"+assetID, nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if !sink.ContainsMessageAtLevel("image_session.read_asset_failed", "error") {
+		t.Fatalf("expected error log image_session.read_asset_failed")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImageSessionListLogsDBErrorAndReturns500(t *testing.T) {
+	sink, cleanup := captureHandlerStructuredLog(t)
+	defer cleanup()
+
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h := NewImageSessionHandler(db, &config.Config{})
+	mock.ExpectQuery("SELECT id, title, sort_order, draft, created_at, updated_at FROM image_generation_sessions").
+		WithArgs(int64(42)).
+		WillReturnError(errors.New("pq: sorry, too many clients already"))
+
+	r := imageSessionTestRouter(h, 42)
+	r.GET("/sessions", h.List)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/sessions", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if !sink.ContainsMessageAtLevel("image_session.list_failed", "error") {
+		t.Fatalf("expected error log image_session.list_failed")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImageSessionListRecordsFiltersBySessionID(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	h := NewImageSessionHandler(db, &config.Config{})
+	sessionID := "f23e3aeb-e1db-4cc8-a34e-761107d2cf6f"
+	payload := `{"id":"e23e3aeb-e1db-4cc8-a34e-761107d2cf6f","sessionId":"f23e3aeb-e1db-4cc8-a34e-761107d2cf6f"}`
+	mock.ExpectQuery("SELECT payload FROM image_generation_records WHERE user_id=\\$1 AND session_id=\\$2 ORDER BY created_at DESC").
+		WithArgs(int64(42), sessionID).
+		WillReturnRows(sqlmock.NewRows([]string{"payload"}).AddRow([]byte(payload)))
+
+	w := httptest.NewRecorder()
+	imageSessionTestRouter(h, 42).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/sessions/records?session_id="+sessionID, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), sessionID) {
+		t.Fatalf("expected filtered payload in body, got %s", w.Body.String())
+	}
+
+	wBad := httptest.NewRecorder()
+	imageSessionTestRouter(h, 42).ServeHTTP(wBad, httptest.NewRequest(http.MethodGet, "/sessions/records?session_id=not-a-uuid", nil))
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid session_id status = %d, body = %s", wBad.Code, wBad.Body.String())
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)

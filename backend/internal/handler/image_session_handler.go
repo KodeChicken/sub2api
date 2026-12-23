@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 )
 
 const imageSessionRoot = "./data/image-sessions"
@@ -58,6 +60,16 @@ func imageSessionUser(c *gin.Context) (int64, bool) {
 
 func validImageSessionID(value string) bool { _, err := uuid.Parse(value); return err == nil }
 
+func logImageSessionError(c *gin.Context, action string, userID int64, err error) {
+	logger.FromContext(c.Request.Context()).Error(action,
+		zap.String("component", "handler.image_session"),
+		zap.Int64("user_id", userID),
+		zap.String("method", c.Request.Method),
+		zap.String("path", c.Request.URL.Path),
+		zap.Error(err),
+	)
+}
+
 func (h *ImageSessionHandler) List(c *gin.Context) {
 	userID, ok := imageSessionUser(c)
 	if !ok {
@@ -65,6 +77,7 @@ func (h *ImageSessionHandler) List(c *gin.Context) {
 	}
 	rows, err := h.db.QueryContext(c.Request.Context(), `SELECT id, title, sort_order, draft, created_at, updated_at FROM image_generation_sessions WHERE user_id = $1 ORDER BY sort_order DESC, created_at DESC`, userID)
 	if err != nil {
+		logImageSessionError(c, "image_session.list_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to list image sessions"})
 		return
 	}
@@ -76,12 +89,14 @@ func (h *ImageSessionHandler) List(c *gin.Context) {
 		var draft []byte
 		var created, updated time.Time
 		if err := rows.Scan(&id, &title, &order, &draft, &created, &updated); err != nil {
+			logImageSessionError(c, "image_session.scan_failed", userID, err)
 			c.JSON(500, gin.H{"message": "Failed to read image sessions"})
 			return
 		}
 		sessions = append(sessions, gin.H{"id": id, "title": title, "sortOrder": order, "createdAt": created.UnixMilli(), "updatedAt": updated.UnixMilli(), "draft": json.RawMessage(draft)})
 	}
-	if rows.Err() != nil {
+	if err := rows.Err(); err != nil {
+		logImageSessionError(c, "image_session.list_rows_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to list image sessions"})
 		return
 	}
@@ -106,6 +121,7 @@ func (h *ImageSessionHandler) Save(c *gin.Context) {
 	}
 	result, err := h.db.ExecContext(c.Request.Context(), `INSERT INTO image_generation_sessions (id,user_id,title,sort_order,created_at,updated_at) VALUES ($1,$2,$3,$4,to_timestamp($5/1000.0),to_timestamp($6/1000.0)) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,sort_order=EXCLUDED.sort_order,updated_at=EXCLUDED.updated_at WHERE image_generation_sessions.user_id=$2`, input.ID, userID, strings.TrimSpace(input.Title), input.SortOrder, input.CreatedAt, input.UpdatedAt)
 	if err != nil {
+		logImageSessionError(c, "image_session.save_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to save image session"})
 		return
 	}
@@ -129,6 +145,7 @@ func (h *ImageSessionHandler) Delete(c *gin.Context) {
 	}
 	result, err := h.db.ExecContext(c.Request.Context(), `DELETE FROM image_generation_sessions WHERE id=$1 AND user_id=$2`, id, userID)
 	if err != nil {
+		logImageSessionError(c, "image_session.delete_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to delete image session"})
 		return
 	}
@@ -153,6 +170,7 @@ func (h *ImageSessionHandler) SaveDraft(c *gin.Context) {
 	}
 	result, err := h.db.ExecContext(c.Request.Context(), `UPDATE image_generation_sessions SET draft=$1 WHERE id=$2 AND user_id=$3`, draft, c.Param("id"), userID)
 	if err != nil {
+		logImageSessionError(c, "image_session.save_draft_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to save image draft"})
 		return
 	}
@@ -169,9 +187,19 @@ func (h *ImageSessionHandler) GetDraft(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var draft []byte
-	if !validImageSessionID(c.Param("id")) || h.db.QueryRowContext(c.Request.Context(), `SELECT draft FROM image_generation_sessions WHERE id=$1 AND user_id=$2`, c.Param("id"), userID).Scan(&draft) != nil {
+	if !validImageSessionID(c.Param("id")) {
 		c.JSON(404, gin.H{"message": "Image session not found"})
+		return
+	}
+	var draft []byte
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT draft FROM image_generation_sessions WHERE id=$1 AND user_id=$2`, c.Param("id"), userID).Scan(&draft)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			c.JSON(404, gin.H{"message": "Image session not found"})
+			return
+		}
+		logImageSessionError(c, "image_session.get_draft_failed", userID, err)
+		c.JSON(500, gin.H{"message": "Failed to load image draft"})
 		return
 	}
 	if len(draft) == 0 {
@@ -192,6 +220,7 @@ func (h *ImageSessionHandler) DeleteDraft(c *gin.Context) {
 	}
 	_, err := h.db.ExecContext(c.Request.Context(), `UPDATE image_generation_sessions SET draft=NULL WHERE id=$1 AND user_id=$2`, c.Param("id"), userID)
 	if err != nil {
+		logImageSessionError(c, "image_session.delete_draft_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to delete image draft"})
 		return
 	}
@@ -203,8 +232,21 @@ func (h *ImageSessionHandler) ListRecords(c *gin.Context) {
 	if !ok {
 		return
 	}
-	rows, err := h.db.QueryContext(c.Request.Context(), `SELECT payload FROM image_generation_records WHERE user_id=$1 ORDER BY created_at DESC`, userID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if sessionID := strings.TrimSpace(c.Query("session_id")); sessionID != "" {
+		if !validImageSessionID(sessionID) {
+			c.JSON(400, gin.H{"message": "Invalid session_id"})
+			return
+		}
+		rows, err = h.db.QueryContext(c.Request.Context(), `SELECT payload FROM image_generation_records WHERE user_id=$1 AND session_id=$2 ORDER BY created_at DESC`, userID, sessionID)
+	} else {
+		rows, err = h.db.QueryContext(c.Request.Context(), `SELECT payload FROM image_generation_records WHERE user_id=$1 ORDER BY created_at DESC`, userID)
+	}
 	if err != nil {
+		logImageSessionError(c, "image_session.list_records_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to list image records"})
 		return
 	}
@@ -212,13 +254,15 @@ func (h *ImageSessionHandler) ListRecords(c *gin.Context) {
 	records := make([]json.RawMessage, 0)
 	for rows.Next() {
 		var payload json.RawMessage
-		if rows.Scan(&payload) != nil {
+		if err := rows.Scan(&payload); err != nil {
+			logImageSessionError(c, "image_session.scan_record_failed", userID, err)
 			c.JSON(500, gin.H{"message": "Failed to read image records"})
 			return
 		}
 		records = append(records, payload)
 	}
-	if rows.Err() != nil {
+	if err := rows.Err(); err != nil {
+		logImageSessionError(c, "image_session.list_records_rows_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to list image records"})
 		return
 	}
@@ -230,9 +274,19 @@ func (h *ImageSessionHandler) GetRecord(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var payload json.RawMessage
-	if !validImageSessionID(c.Param("record")) || h.db.QueryRowContext(c.Request.Context(), `SELECT payload FROM image_generation_records WHERE id=$1 AND user_id=$2`, c.Param("record"), userID).Scan(&payload) != nil {
+	if !validImageSessionID(c.Param("record")) {
 		c.JSON(404, gin.H{"message": "Image record not found"})
+		return
+	}
+	var payload json.RawMessage
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT payload FROM image_generation_records WHERE id=$1 AND user_id=$2`, c.Param("record"), userID).Scan(&payload)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			c.JSON(404, gin.H{"message": "Image record not found"})
+			return
+		}
+		logImageSessionError(c, "image_session.get_record_failed", userID, err)
+		c.JSON(500, gin.H{"message": "Failed to load image record"})
 		return
 	}
 	c.Data(200, "application/json", payload)
@@ -256,6 +310,7 @@ func (h *ImageSessionHandler) SaveRecord(c *gin.Context) {
 	}
 	result, err := h.db.ExecContext(c.Request.Context(), `INSERT INTO image_generation_records (id,session_id,user_id,payload,created_at) SELECT $1,id,$3,$4,to_timestamp($5/1000.0) FROM image_generation_sessions WHERE id=$2 AND user_id=$3 ON CONFLICT (id) DO UPDATE SET payload=EXCLUDED.payload WHERE image_generation_records.user_id=$3 AND image_generation_records.session_id=EXCLUDED.session_id`, input.ID, input.SessionID, userID, payload, input.CreatedAt)
 	if err != nil {
+		logImageSessionError(c, "image_session.save_record_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to save image record"})
 		return
 	}
@@ -278,6 +333,7 @@ func (h *ImageSessionHandler) DeleteRecord(c *gin.Context) {
 	}
 	_, err := h.db.ExecContext(c.Request.Context(), `DELETE FROM image_generation_records WHERE id=$1 AND user_id=$2`, c.Param("record"), userID)
 	if err != nil {
+		logImageSessionError(c, "image_session.delete_record_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to delete image record"})
 		return
 	}
@@ -295,7 +351,12 @@ func (h *ImageSessionHandler) UploadAsset(c *gin.Context) {
 		return
 	}
 	var exists bool
-	if h.db.QueryRowContext(c.Request.Context(), `SELECT EXISTS(SELECT 1 FROM image_generation_sessions WHERE id=$1 AND user_id=$2)`, sessionID, userID).Scan(&exists) != nil || !exists {
+	if err := h.db.QueryRowContext(c.Request.Context(), `SELECT EXISTS(SELECT 1 FROM image_generation_sessions WHERE id=$1 AND user_id=$2)`, sessionID, userID).Scan(&exists); err != nil {
+		logImageSessionError(c, "image_session.check_session_failed", userID, err)
+		c.JSON(500, gin.H{"message": "Failed to verify image session"})
+		return
+	}
+	if !exists {
 		c.JSON(404, gin.H{"message": "Image session not found"})
 		return
 	}
@@ -317,6 +378,7 @@ func (h *ImageSessionHandler) UploadAsset(c *gin.Context) {
 			c.JSON(400, gin.H{"message": "Unsupported image format"})
 			return
 		}
+		logImageSessionError(c, "image_session.store_asset_failed", userID, err)
 		c.JSON(500, gin.H{"message": "Failed to store image"})
 		return
 	}
@@ -469,8 +531,14 @@ func (h *ImageSessionHandler) ReadAsset(c *gin.Context) {
 		return
 	}
 	var relative, mime string
-	if h.db.QueryRowContext(c.Request.Context(), `SELECT path,mime_type FROM image_generation_assets WHERE id=$1 AND user_id=$2`, c.Param("asset"), userID).Scan(&relative, &mime) != nil {
-		c.Status(404)
+	err := h.db.QueryRowContext(c.Request.Context(), `SELECT path,mime_type FROM image_generation_assets WHERE id=$1 AND user_id=$2`, c.Param("asset"), userID).Scan(&relative, &mime)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			c.Status(404)
+			return
+		}
+		logImageSessionError(c, "image_session.read_asset_failed", userID, err)
+		c.JSON(500, gin.H{"message": "Failed to load image asset"})
 		return
 	}
 	// The path is written only by UploadAsset; still reject malformed database values.
