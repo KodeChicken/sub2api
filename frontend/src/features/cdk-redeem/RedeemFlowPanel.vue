@@ -648,3 +648,328 @@
         <div
           v-if="currentOrder?.status === 'failed' || currentOrder?.status === 'cancelled'"
           class="space-y-3 rounded-xl border border-red-200 bg-red-50 p-4 dark:border-red-800/60 dark:bg-red-900/20"
+        >
+          <p class="text-sm font-semibold text-red-900 dark:text-red-200">
+            {{
+              currentOrder.status === 'cancelled'
+                ? t('cdkRedeem.order.cancelledTitle')
+                : t('cdkRedeem.order.failedTitle')
+            }}
+          </p>
+          <p v-if="failureMessage" class="text-sm text-red-700 dark:text-red-300">
+            {{ failureMessage }}
+          </p>
+          <button type="button" class="btn btn-secondary btn-sm" @click="resetFlow">
+            {{ t('cdkRedeem.order.startNew') }}
+          </button>
+        </div>
+
+        <!-- Non-terminal polling indicator & cancel control -->
+        <div
+          v-if="currentOrder && !isTerminal"
+          class="flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 pt-4 dark:border-dark-700"
+        >
+          <div class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+            <span class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-primary-500 border-t-transparent"></span>
+            <span>{{ t('cdkRedeem.order.pollingHint') }}</span>
+          </div>
+
+          <div v-if="currentOrder.status !== 'cancelling'" class="flex items-center gap-2">
+            <template v-if="confirmingCancel">
+              <span class="text-xs text-gray-600 dark:text-gray-300">
+                {{ t('cdkRedeem.order.cancelConfirmHint') }}
+              </span>
+              <button
+                type="button"
+                class="btn btn-danger btn-sm"
+                :disabled="cancellingOrder"
+                @click="handleCancelOrder"
+              >
+                {{ cancellingOrder ? t('cdkRedeem.order.cancelling') : t('cdkRedeem.order.confirmCancel') }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="cancellingOrder"
+                @click="confirmingCancel = false"
+              >
+                {{ t('common.cancel') }}
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="btn btn-secondary btn-sm text-red-600 hover:text-red-700 dark:text-red-400"
+              @click="confirmingCancel = true"
+            >
+              {{ t('cdkRedeem.order.cancelButton') }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="orderError"
+          class="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700 dark:border-red-800/60 dark:bg-red-900/20 dark:text-red-300"
+        >
+          {{ orderError }}
+        </div>
+      </template>
+    </section>
+
+    <StripeVerificationModal
+      :show="verificationModalOpen"
+      :order-id="activeOrderId"
+      :order-token="activeOrderToken"
+      @close="verificationModalOpen = false"
+      @completed="handleVerificationCompleted"
+    />
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import Icon from '@/components/icons/Icon.vue'
+import { sanitizeUrl } from '@/utils/url'
+import {
+  cdkRedeemAPI,
+  type CDKCreateRedemptionRequest,
+  type CDKInvoice,
+  type CDKPreflightResponse,
+  type CDKPreviewResponse,
+  type CDKSanitizedRedemption,
+} from '@/api/cdkRedeem'
+import StripeVerificationModal from './StripeVerificationModal.vue'
+import { extractCDKErrorReason, resolveCDKErrorMessage } from './errorMessages'
+import {
+  US_TAX_FREE_STATES,
+  US_ZIP_REGEX,
+  clearActiveOrderRef,
+  formatCDKDateTime,
+  generateClientUUID,
+  isTerminalOrderStatus,
+  parseAndValidateChatGPTSession,
+  saveActiveOrderRef,
+  type ActiveOrderRef,
+} from './sessionValidation'
+
+const MAX_PREFLIGHT_RETRIES = 15
+const ORDER_POLL_INTERVAL_MS = 3000
+
+const emit = defineEmits<{
+  (e: 'go-lookup'): void
+  (e: 'active-order-changed', ref: ActiveOrderRef | null): void
+}>()
+
+const { t } = useI18n()
+
+const step = ref<1 | 2 | 3 | 4>(1)
+
+// Step 1 state
+const codeInput = ref('')
+const previewLoading = ref(false)
+const previewError = ref('')
+const previewResult = ref<CDKPreviewResponse | null>(null)
+
+// Step 2 state
+const sessionInput = ref('')
+const sessionEmail = ref('')
+const parsedSession = ref<Record<string, unknown> | null>(null)
+const preflightLoading = ref(false)
+const preflightError = ref('')
+const preflightResult = ref<CDKPreflightResponse | null>(null)
+const pricingCountdown = ref(0)
+const pricingRetries = ref(0)
+let pricingTimer: ReturnType<typeof setInterval> | null = null
+
+// Step 3 state
+const billingExpanded = ref(false)
+const billingForm = reactive({
+  name: '',
+  line1: '',
+  line2: '',
+  city: '',
+  state: '',
+  postal_code: '',
+})
+const clientRequestId = ref('')
+const submitIdempotencyKey = ref('')
+const submittingOrder = ref(false)
+const submitError = ref('')
+
+// Step 4 state
+const activeOrderId = ref('')
+const activeOrderToken = ref('')
+const currentOrder = ref<CDKSanitizedRedemption | null>(null)
+const orderError = ref('')
+const orderTokenInvalid = ref(false)
+const verificationModalOpen = ref(false)
+const autoOpenedForOrderId = ref('')
+const refreshSessionInput = ref('')
+const refreshSessionError = ref('')
+const refreshIdempotencyKey = ref('')
+const refreshingSession = ref(false)
+const confirmingCancel = ref(false)
+const cancelIdempotencyKey = ref('')
+const cancellingOrder = ref(false)
+const invoiceLoading = ref(false)
+const invoice = ref<CDKInvoice | null>(null)
+let orderPollTimer: ReturnType<typeof setInterval> | null = null
+
+const stepItems = computed(() => [
+  { number: 1, label: t('cdkRedeem.steps.preview') },
+  { number: 2, label: t('cdkRedeem.steps.session') },
+  { number: 3, label: t('cdkRedeem.steps.confirm') },
+  { number: 4, label: t('cdkRedeem.steps.track') },
+])
+
+const isTerminal = computed(() => isTerminalOrderStatus(currentOrder.value?.status))
+
+const requiresVerification = computed(() => {
+  const order = currentOrder.value
+  if (!order || isTerminalOrderStatus(order.status)) return false
+  return order.status === 'requires_action' || order.required_action?.type === 'payment_verification'
+})
+
+const failureMessage = computed(() => {
+  const order = currentOrder.value
+  if (!order) return ''
+  const errCode = order.result_error_code || order.failure_code
+  if (errCode) {
+    return resolveCDKErrorMessage({ reason: errCode, message: order.failure_reason || order.message }, t)
+  }
+  return order.failure_reason || order.message || ''
+})
+
+const safeHostedInvoiceUrl = computed(() =>
+  sanitizeUrl(invoice.value?.hosted_invoice_url || '', { allowRelative: false }),
+)
+const safeInvoicePdfUrl = computed(() =>
+  sanitizeUrl(invoice.value?.invoice_pdf || invoice.value?.pdf_url || '', { allowRelative: false }),
+)
+
+watch(refreshSessionInput, () => {
+  refreshIdempotencyKey.value = ''
+})
+
+function clearPricingTimer() {
+  if (pricingTimer !== null) {
+    clearInterval(pricingTimer)
+    pricingTimer = null
+  }
+  pricingCountdown.value = 0
+}
+
+function clearOrderPollTimer() {
+  if (orderPollTimer !== null) {
+    clearInterval(orderPollTimer)
+    orderPollTimer = null
+  }
+}
+
+function statusLabel(status: string | undefined): string {
+  switch (status) {
+    case 'pending':
+      return t('cdkRedeem.status.pending')
+    case 'queued':
+      return t('cdkRedeem.status.queued')
+    case 'processing':
+      return t('cdkRedeem.status.processing')
+    case 'requires_action':
+      return t('cdkRedeem.status.requiresAction')
+    case 'needs_session':
+      return t('cdkRedeem.status.needsSession')
+    case 'cancelling':
+      return t('cdkRedeem.status.cancelling')
+    case 'completed':
+      return t('cdkRedeem.status.completed')
+    case 'failed':
+      return t('cdkRedeem.status.failed')
+    case 'cancelled':
+      return t('cdkRedeem.status.cancelled')
+    default:
+      return status || t('cdkRedeem.status.pending')
+  }
+}
+
+function statusBadgeClass(status: string | undefined): string {
+  switch (status) {
+    case 'completed':
+      return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-200'
+    case 'requires_action':
+    case 'needs_session':
+      return 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-200'
+    case 'failed':
+    case 'cancelled':
+      return 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-200'
+    default:
+      return 'bg-primary-100 text-primary-800 dark:bg-primary-900/40 dark:text-primary-200'
+  }
+}
+
+async function handlePreview() {
+  const code = codeInput.value.trim()
+  if (!code || previewLoading.value) return
+
+  previewLoading.value = true
+  previewError.value = ''
+  previewResult.value = null
+
+  try {
+    previewResult.value = await cdkRedeemAPI.previewCode(code)
+  } catch (err) {
+    previewError.value = resolveCDKErrorMessage(err, t)
+  } finally {
+    previewLoading.value = false
+  }
+}
+
+function goToStep2() {
+  if (!previewResult.value) return
+  preflightError.value = ''
+  clearPricingTimer()
+  pricingRetries.value = 0
+  step.value = 2
+}
+
+function cancelPricingRetry() {
+  clearPricingTimer()
+  preflightError.value = t('cdkRedeem.redeem.pricingCancelled')
+}
+
+async function handleStartPreflight() {
+  clearPricingTimer()
+  pricingRetries.value = 0
+  preflightError.value = ''
+
+  const validated = parseAndValidateChatGPTSession(sessionInput.value)
+  if (!validated.ok) {
+    preflightError.value = t(validated.errorKey)
+    return
+  }
+
+  parsedSession.value = validated.session
+  sessionEmail.value = validated.email
+  await runPreflight()
+}
+
+async function runPreflight() {
+  if (!previewResult.value?.redemption_token || !parsedSession.value || preflightLoading.value) return
+
+  preflightLoading.value = true
+  preflightError.value = ''
+
+  try {
+    const res = await cdkRedeemAPI.preflight({
+      redemption_token: previewResult.value.redemption_token,
+      session: parsedSession.value,
+    })
+
+    if (res.status === 'pricing') {
+      if (pricingRetries.value >= MAX_PREFLIGHT_RETRIES) {
+        preflightError.value = t('cdkRedeem.redeem.pricingMaxRetries')
+        return
+      }
+      pricingRetries.value += 1
+      const waitSeconds = Math.max(1, Math.min(60, Math.ceil(res.retry_after || 3)))
+      pricingCountdown.value = waitSeconds
