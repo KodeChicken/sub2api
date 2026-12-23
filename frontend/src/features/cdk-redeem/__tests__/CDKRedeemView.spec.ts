@@ -318,3 +318,325 @@ describe('CDKRedeemView', () => {
 
   it('completes 4-step redemption flow with pricing retry, minimal sessionStorage, polling, and invoice', async () => {
     vi.useFakeTimers()
+
+    previewCode.mockResolvedValueOnce({
+      redemption_token: 'rtok_123',
+      credential_type: 'chatgpt_plus',
+      product: 'ChatGPT',
+      plan: 'Plus Monthly',
+      title: 'ChatGPT Plus',
+    })
+
+    preflight
+      .mockResolvedValueOnce({
+        status: 'pricing',
+        retry_after: 2,
+      })
+      .mockResolvedValueOnce({
+        status: 'ready',
+        preflight_token: 'ptok_456',
+        account_email: 'alice@example.com',
+        product: 'ChatGPT',
+        plan: 'Plus Monthly',
+        billing_required: false,
+      })
+
+    createRedemption.mockResolvedValueOnce({
+      order: {
+        id: 'ord_789',
+        status: 'processing',
+        account_email: 'alice@example.com',
+        product: 'ChatGPT',
+        plan: 'Plus Monthly',
+      },
+      order_token: 'otok_secret',
+    })
+
+    getRedemption
+      .mockResolvedValueOnce({
+        order: {
+          id: 'ord_789',
+          status: 'processing',
+          account_email: 'alice@example.com',
+          product: 'ChatGPT',
+          plan: 'Plus Monthly',
+        },
+      })
+      .mockResolvedValueOnce({
+        order: {
+          id: 'ord_789',
+          status: 'completed',
+          account_email: 'alice@example.com',
+          product: 'ChatGPT',
+          plan: 'Plus Monthly',
+        },
+      })
+
+    getInvoice.mockResolvedValueOnce({
+      invoice: {
+        invoice_number: 'INV-2026-0001',
+        status: 'paid',
+        account_email: 'alice@example.com',
+      },
+    })
+
+    const wrapper = mountCDKView({ authenticated: false, cdkEnabled: true })
+    await flushPromises()
+
+    // Step 1: preview
+    await wrapper.get('[data-testid="cdk-code-input"]').setValue('CODE-SENSITIVE-999')
+    await wrapper.get('[data-testid="preview-submit-btn"]').trigger('submit')
+    await flushPromises()
+
+    expect(previewCode).toHaveBeenCalledWith('CODE-SENSITIVE-999')
+    expect(wrapper.find('[data-testid="preview-result-card"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="step1-continue-btn"]').trigger('click')
+    await flushPromises()
+
+    // Step 2: session + pricing countdown auto-retry
+    await wrapper.get('[data-testid="cdk-session-input"]').setValue(SAMPLE_SESSION_JSON)
+    await wrapper.get('[data-testid="preflight-submit-btn"]').trigger('submit')
+    await flushPromises()
+
+    expect(preflight).toHaveBeenCalledTimes(1)
+    expect(preflight).toHaveBeenNthCalledWith(1, {
+      redemption_token: 'rtok_123',
+      session: JSON.parse(SAMPLE_SESSION_JSON),
+    })
+    expect(wrapper.find('[data-testid="pricing-countdown-banner"]').exists()).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+
+    expect(preflight).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="submit-order-btn"]').exists()).toBe(true)
+
+    // Step 3: submit with idempotency headers
+    await wrapper.get('[data-testid="submit-order-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(createRedemption).toHaveBeenCalledTimes(1)
+    const [reqPayload, idempKey] = createRedemption.mock.calls[0]
+    expect(reqPayload.preflight_token).toBe('ptok_456')
+    expect(typeof reqPayload.client_request_id).toBe('string')
+    expect(reqPayload.client_request_id.length).toBeGreaterThanOrEqual(8)
+    expect(idempKey.length).toBeGreaterThanOrEqual(8)
+    expect(idempKey.length).toBeLessThanOrEqual(128)
+
+    // Strict storage invariant: never store code or session JSON
+    const rawSaved = sessionStorage.getItem(ACTIVE_ORDER_STORAGE_KEY)
+    expect(rawSaved).toBe(JSON.stringify({ orderId: 'ord_789', orderToken: 'otok_secret' }))
+    expect(rawSaved).not.toContain('CODE-SENSITIVE-999')
+    expect(rawSaved).not.toContain('tok_sample_access_123')
+    expect(localStorage.getItem(ACTIVE_ORDER_STORAGE_KEY)).toBeNull()
+
+    // Step 4: poll to completion and view invoice
+    await vi.advanceTimersByTimeAsync(3000)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="order-completed-card"]').exists()).toBe(true)
+    expect(sessionStorage.getItem(ACTIVE_ORDER_STORAGE_KEY)).toBeNull()
+
+    await wrapper.get('[data-testid="view-invoice-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(getInvoice).toHaveBeenCalledWith('ord_789', 'otok_secret')
+    expect(wrapper.get('[data-testid="invoice-card"]').text()).toContain('INV-2026-0001')
+
+    wrapper.unmount()
+  })
+
+  it('opens StripeVerificationModal on requires_action, shows & copies OTP, and submits result', async () => {
+    vi.useFakeTimers()
+
+    sessionStorage.setItem(
+      ACTIVE_ORDER_STORAGE_KEY,
+      JSON.stringify({ orderId: 'ord_verify', orderToken: 'otok_verify' }),
+    )
+
+    getRedemption.mockResolvedValue({
+      order: {
+        id: 'ord_verify',
+        status: 'requires_action',
+        account_email: 'alice@example.com',
+        required_action: { type: 'payment_verification' },
+      },
+    })
+
+    createVerificationSession.mockResolvedValueOnce({
+      provider: 'stripe',
+      publishable_key: 'pk_test_123',
+      client_secret: 'pi_secret_123',
+    })
+
+    getVerificationCode.mockResolvedValue({
+      available: true,
+      code: '884920',
+      expires_at: '2026-12-23T16:00:00Z',
+    })
+
+    let resolveAction!: (value: Record<string, unknown>) => void
+    handleNextAction.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveAction = resolve
+        }),
+    )
+
+    submitVerificationResult.mockResolvedValueOnce({
+      order: {
+        id: 'ord_verify',
+        status: 'processing',
+        account_email: 'alice@example.com',
+      },
+    })
+
+    const wrapper = mountCDKView({ authenticated: false, cdkEnabled: true })
+    await flushPromises()
+
+    // Resume from saved banner
+    const resumeBanner = wrapper.get('[data-testid="resume-order-banner"]')
+    await resumeBanner.find('button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="requires-action-banner"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="verification-code-banner"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="verification-code-value"]').text()).toBe('884920')
+    expect(wrapper.text()).toContain('请复制上方一次性验证码')
+
+    await wrapper.get('[data-testid="copy-verification-code-btn"]').trigger('click')
+    expect(copyToClipboard).toHaveBeenCalledWith('884920', '已复制')
+
+    // Complete verification challenge
+    resolveAction({})
+    await flushPromises()
+
+    expect(submitVerificationResult).toHaveBeenCalledWith('ord_verify', 'otok_verify')
+    expect(wrapper.find('[data-testid="base-dialog-stub"]').exists()).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('resumes Step 4 order tracking from single code lookup when order_token is present', async () => {
+    queryCode.mockResolvedValueOnce({
+      lookup: {
+        masked_code: 'CODE-****-123',
+        status: 'processing',
+        product: 'ChatGPT',
+        plan: 'Plus',
+        account_email: 'bob@example.com',
+        order: {
+          id: 'ord_from_lookup',
+          status: 'processing',
+          account_email: 'bob@example.com',
+        },
+      },
+      order_token: 'otok_lookup',
+    })
+
+    getRedemption.mockResolvedValue({
+      order: {
+        id: 'ord_from_lookup',
+        status: 'processing',
+        account_email: 'bob@example.com',
+        product: 'ChatGPT',
+        plan: 'Plus',
+      },
+    })
+
+    const wrapper = mountCDKView({ authenticated: false, cdkEnabled: true })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="cdk-tab-lookup"]').trigger('click')
+    await wrapper.get('[data-testid="lookup-single-input"]').setValue('CODE-FULL-123')
+    await wrapper.get('[data-testid="lookup-single-btn"]').trigger('submit')
+    await flushPromises()
+
+    expect(queryCode).toHaveBeenCalledWith('CODE-FULL-123')
+    expect(wrapper.find('[data-testid="lookup-resume-order-btn"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="lookup-resume-order-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(getRedemption).toHaveBeenCalledWith('ord_from_lookup', 'otok_lookup')
+    expect(wrapper.text()).toContain('ord_from_lookup')
+    expect(sessionStorage.getItem(ACTIVE_ORDER_STORAGE_KEY)).toBe(
+      JSON.stringify({ orderId: 'ord_from_lookup', orderToken: 'otok_lookup' }),
+    )
+
+    wrapper.unmount()
+  })
+
+  it('renders account eligibility badges without price fields and handles 429 countdown', async () => {
+    vi.useFakeTimers()
+
+    checkAccount
+      .mockResolvedValueOnce({
+        account_email: 'alice@example.com',
+        account_status: 'active',
+        current_plan: 'free',
+        plus_50_percent_discount: { eligible: true, percent_off: 50, reason: 'campaign' },
+        upgrade: {
+          eligible: true,
+          reason: 'ready',
+          plans: [{ id: 'plus', label: 'Plus', eligible: true, reason: 'available' }],
+        },
+      })
+      .mockRejectedValueOnce({
+        status: 429,
+        reason: 'RATE_LIMITED',
+        message: 'Too many requests',
+        retryAfter: 5,
+      })
+
+    const wrapper = mountCDKView({ authenticated: false, cdkEnabled: true })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="cdk-tab-check"]').trigger('click')
+    await wrapper.get('[data-testid="account-check-input"]').setValue(SAMPLE_SESSION_JSON)
+    await wrapper.get('[data-testid="account-check-btn"]').trigger('submit')
+    await flushPromises()
+
+    const resultText = wrapper.get('[data-testid="account-check-result"]').text()
+    expect(resultText).toContain('alice@example.com')
+    expect(resultText).toContain('Plus')
+    expect(resultText).toContain('50%')
+    expect(resultText).not.toMatch(/\$\d/)
+
+    // Trigger 429 countdown
+    await wrapper.get('[data-testid="account-check-btn"]').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="account-check-rate-limit"]').text()).toContain('5 秒')
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="account-check-rate-limit"]').text()).toContain('3 秒')
+
+    wrapper.unmount()
+  })
+
+  it('keeps rendered HTML and all CDK production sources strictly white-label', async () => {
+    const wrapper = mountCDKView({ authenticated: false, cdkEnabled: true })
+    await flushPromises()
+
+    const rendered = wrapper.html().toLowerCase()
+    const terms = forbiddenPatterns()
+
+    for (const term of terms) {
+      expect(rendered).not.toContain(term.toLowerCase())
+    }
+
+    const entries = Object.entries(cdkProductionSources)
+    expect(entries.length).toBeGreaterThanOrEqual(10)
+
+    for (const [path, source] of entries) {
+      const lower = source.toLowerCase()
+      for (const term of terms) {
+        expect(lower, `${path} contains forbidden white-label term`).not.toContain(term.toLowerCase())
+      }
+    }
+
+    wrapper.unmount()
+  })
+})
