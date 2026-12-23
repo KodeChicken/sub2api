@@ -159,6 +159,15 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/admin/prompt-audit/events/batch-delete":       {},
 	"POST /api/v1/admin/prompt-audit/events/delete-preview":     {},
 	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":   {},
+	"PUT /api/v1/admin/cdk-redeem/config":                       {},
+	"POST /api/v1/admin/cdk-redeem/test":                        {},
+	"POST /api/v1/cdk-redeem/previews":                          {},
+	"POST /api/v1/cdk-redeem/preflights":                        {},
+	"POST /api/v1/cdk-redeem/redemptions":                       {},
+	"PUT /api/v1/cdk-redeem/redemptions/:id/account-session":    {},
+	"POST /api/v1/cdk-redeem/code-queries":                      {},
+	"POST /api/v1/cdk-redeem/code-batch-queries":                {},
+	"POST /api/v1/cdk-redeem/account-checks":                    {},
 }
 
 // NewAuditLogMiddleware 创建审计中间件。

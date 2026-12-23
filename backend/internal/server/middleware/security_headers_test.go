@@ -130,6 +130,7 @@ func TestSecurityHeaders(t *testing.T) {
 		assert.Contains(t, csp, "'nonce-")
 		assert.Contains(t, csp, CloudflareInsightsDomain)
 		assert.Equal(t, 1, countDirectiveValue(csp, "worker-src", TencentCaptchaWorkerSource))
+		assert.Equal(t, 1, countDirectiveValue(csp, "connect-src", StripeAPIDomain))
 	})
 
 	t.Run("old_custom_policy_dynamically_allows_same_origin_frames", func(t *testing.T) {

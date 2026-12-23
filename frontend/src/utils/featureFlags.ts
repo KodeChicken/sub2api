@@ -119,6 +119,11 @@ export const FeatureFlags = {
     mode: 'opt-in',
     label: 'Plugin Management',
   }),
+  cdkRedeem: defineFlag({
+    key: 'cdk_redeem_enabled',
+    mode: 'opt-in',
+    label: 'CDK Redeem',
+  }),
   payment: defineFlag({
     key: 'payment_enabled',
     mode: 'opt-out',

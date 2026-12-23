@@ -578,6 +578,14 @@ const (
 	// not stop or otherwise change already loaded plugin runtimes.
 	SettingKeyPluginManagementEnabled = "plugin_management_enabled"
 
+	// SettingKeyCDKRedeemEnabled controls the public stateless white-label CDK
+	// redemption center (/cdk-redeem and /api/v1/cdk-redeem/*). Defaults to false.
+	SettingKeyCDKRedeemEnabled = "cdk_redeem_enabled"
+	// SettingKeyCDKRedeemAPIBaseURL stores the upstream API base URL (admin-only).
+	SettingKeyCDKRedeemAPIBaseURL = "cdk_redeem_api_base_url"
+	// SettingKeyCDKRedeemAPIKeyEncrypted stores the AES-256-GCM encrypted upstream API key (admin-only).
+	SettingKeyCDKRedeemAPIKeyEncrypted = "cdk_redeem_api_key_encrypted"
+
 	// SettingKeyUpstreamBillingProbeSettings stores the global enable switch and interval
 	// for probing remote Sub2API API-key billing metadata.
 	SettingKeyUpstreamBillingProbeSettings = "upstream_billing_probe_settings"
