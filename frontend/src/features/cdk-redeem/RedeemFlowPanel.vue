@@ -973,3 +973,313 @@ async function runPreflight() {
       pricingRetries.value += 1
       const waitSeconds = Math.max(1, Math.min(60, Math.ceil(res.retry_after || 3)))
       pricingCountdown.value = waitSeconds
+      pricingTimer = setInterval(() => {
+        if (pricingCountdown.value <= 1) {
+          clearPricingTimer()
+          void runPreflight()
+        } else {
+          pricingCountdown.value -= 1
+        }
+      }, 1000)
+      return
+    }
+
+    preflightResult.value = res
+    billingExpanded.value = Boolean(res.billing_required)
+    clientRequestId.value = generateClientUUID()
+    submitIdempotencyKey.value = generateClientUUID()
+    submitError.value = ''
+    step.value = 3
+  } catch (err) {
+    preflightError.value = resolveCDKErrorMessage(err, t)
+  } finally {
+    preflightLoading.value = false
+  }
+}
+
+function buildBillingPayload():
+  | { ok: true; billing_name?: string; billing_address?: CDKCreateRedemptionRequest['billing_address'] }
+  | { ok: false; message: string } {
+  const name = billingForm.name.trim()
+  const line1 = billingForm.line1.trim()
+  const line2 = billingForm.line2.trim()
+  const city = billingForm.city.trim()
+  const state = billingForm.state.trim().toUpperCase()
+  const postalCode = billingForm.postal_code.trim()
+
+  const anyAddressFilled = Boolean(line1 || line2 || city || state || postalCode)
+  const required = Boolean(preflightResult.value?.billing_required)
+
+  if (!required && !name && !anyAddressFilled) {
+    return { ok: true }
+  }
+
+  if (required && !name) {
+    return { ok: false, message: t('cdkRedeem.validation.billingNameRequired') }
+  }
+
+  if (required || anyAddressFilled) {
+    if (!line1 || !city) {
+      return { ok: false, message: t('cdkRedeem.validation.billingAddressIncomplete') }
+    }
+    if (!US_TAX_FREE_STATES.includes(state as (typeof US_TAX_FREE_STATES)[number])) {
+      return { ok: false, message: t('cdkRedeem.validation.billingStateInvalid') }
+    }
+    if (!US_ZIP_REGEX.test(postalCode)) {
+      return { ok: false, message: t('cdkRedeem.validation.billingZipInvalid') }
+    }
+    return {
+      ok: true,
+      billing_name: name || undefined,
+      billing_address: {
+        line1,
+        line2: line2 || undefined,
+        city,
+        state,
+        postal_code: postalCode,
+        country: 'US',
+      },
+    }
+  }
+
+  return { ok: true, billing_name: name || undefined }
+}
+
+async function handleSubmitOrder() {
+  if (!preflightResult.value?.preflight_token || submittingOrder.value) return
+
+  submitError.value = ''
+  const billing = buildBillingPayload()
+  if (!billing.ok) {
+    billingExpanded.value = true
+    submitError.value = billing.message
+    return
+  }
+
+  if (!clientRequestId.value) clientRequestId.value = generateClientUUID()
+  if (!submitIdempotencyKey.value) submitIdempotencyKey.value = generateClientUUID()
+
+  submittingOrder.value = true
+  try {
+    const payload: CDKCreateRedemptionRequest = {
+      preflight_token: preflightResult.value.preflight_token,
+      client_request_id: clientRequestId.value,
+      ...(billing.billing_name ? { billing_name: billing.billing_name } : {}),
+      ...(billing.billing_address ? { billing_address: billing.billing_address } : {}),
+    }
+
+    const res = await cdkRedeemAPI.createRedemption(payload, submitIdempotencyKey.value)
+
+    // Clear raw session JSON from memory immediately after order creation
+    sessionInput.value = ''
+    parsedSession.value = null
+
+    enterOrderTracking(res.order.id, res.order_token, res.order)
+  } catch (err) {
+    submitError.value = resolveCDKErrorMessage(err, t)
+  } finally {
+    submittingOrder.value = false
+  }
+}
+
+function applyOrderState(order: CDKSanitizedRedemption) {
+  currentOrder.value = order
+  if (isTerminalOrderStatus(order.status)) {
+    clearOrderPollTimer()
+    clearActiveOrderRef()
+    emit('active-order-changed', null)
+    verificationModalOpen.value = false
+    return
+  }
+
+  const needsVerify =
+    order.status === 'requires_action' || order.required_action?.type === 'payment_verification'
+  if (needsVerify && autoOpenedForOrderId.value !== order.id) {
+    autoOpenedForOrderId.value = order.id
+    verificationModalOpen.value = true
+  }
+}
+
+function enterOrderTracking(orderId: string, orderToken: string, initialOrder?: CDKSanitizedRedemption) {
+  clearPricingTimer()
+  clearOrderPollTimer()
+  activeOrderId.value = orderId
+  activeOrderToken.value = orderToken
+  orderError.value = ''
+  orderTokenInvalid.value = false
+  invoice.value = null
+  confirmingCancel.value = false
+  cancelIdempotencyKey.value = ''
+  refreshSessionInput.value = ''
+  refreshSessionError.value = ''
+  refreshIdempotencyKey.value = ''
+  autoOpenedForOrderId.value = ''
+  step.value = 4
+
+  saveActiveOrderRef({ orderId, orderToken })
+  emit('active-order-changed', { orderId, orderToken })
+
+  if (initialOrder) {
+    applyOrderState(initialOrder)
+  }
+
+  if (!initialOrder || !isTerminalOrderStatus(initialOrder.status)) {
+    void pollOrderOnce()
+    orderPollTimer = setInterval(() => {
+      void pollOrderOnce()
+    }, ORDER_POLL_INTERVAL_MS)
+  }
+}
+
+async function pollOrderOnce() {
+  if (!activeOrderId.value || !activeOrderToken.value) return
+  try {
+    const res = await cdkRedeemAPI.getRedemption(activeOrderId.value, activeOrderToken.value)
+    orderError.value = ''
+    applyOrderState(res.order)
+  } catch (err) {
+    if (extractCDKErrorReason(err) === 'CDK_ORDER_TOKEN_INVALID') {
+      clearOrderPollTimer()
+      clearActiveOrderRef()
+      emit('active-order-changed', null)
+      orderTokenInvalid.value = true
+      verificationModalOpen.value = false
+      return
+    }
+    orderError.value = resolveCDKErrorMessage(err, t)
+  }
+}
+
+function handleVerificationCompleted(order: CDKSanitizedRedemption) {
+  applyOrderState(order)
+  if (!isTerminalOrderStatus(order.status)) {
+    void pollOrderOnce()
+  }
+}
+
+async function handleRefreshSession() {
+  if (!activeOrderId.value || !activeOrderToken.value || refreshingSession.value) return
+  refreshSessionError.value = ''
+
+  const validated = parseAndValidateChatGPTSession(refreshSessionInput.value)
+  if (!validated.ok) {
+    refreshSessionError.value = t(validated.errorKey)
+    return
+  }
+
+  if (!refreshIdempotencyKey.value) {
+    refreshIdempotencyKey.value = generateClientUUID()
+  }
+
+  refreshingSession.value = true
+  try {
+    const res = await cdkRedeemAPI.refreshAccountSession(
+      activeOrderId.value,
+      activeOrderToken.value,
+      validated.session,
+      refreshIdempotencyKey.value,
+    )
+    refreshSessionInput.value = ''
+    refreshIdempotencyKey.value = ''
+    applyOrderState(res.order)
+  } catch (err) {
+    refreshSessionError.value = resolveCDKErrorMessage(err, t)
+  } finally {
+    refreshingSession.value = false
+  }
+}
+
+async function handleCancelOrder() {
+  if (!activeOrderId.value || !activeOrderToken.value || cancellingOrder.value) return
+  if (!cancelIdempotencyKey.value) {
+    cancelIdempotencyKey.value = generateClientUUID()
+  }
+
+  cancellingOrder.value = true
+  orderError.value = ''
+  try {
+    const res = await cdkRedeemAPI.cancelRedemption(
+      activeOrderId.value,
+      activeOrderToken.value,
+      cancelIdempotencyKey.value,
+    )
+    confirmingCancel.value = false
+    applyOrderState(res.order)
+  } catch (err) {
+    orderError.value = resolveCDKErrorMessage(err, t)
+  } finally {
+    cancellingOrder.value = false
+  }
+}
+
+async function handleFetchInvoice() {
+  if (!activeOrderId.value || !activeOrderToken.value || invoiceLoading.value) return
+  invoiceLoading.value = true
+  orderError.value = ''
+  try {
+    const res = await cdkRedeemAPI.getInvoice(activeOrderId.value, activeOrderToken.value)
+    invoice.value = res.invoice
+  } catch (err) {
+    orderError.value = resolveCDKErrorMessage(err, t)
+  } finally {
+    invoiceLoading.value = false
+  }
+}
+
+function resetFlow() {
+  clearPricingTimer()
+  clearOrderPollTimer()
+  verificationModalOpen.value = false
+  step.value = 1
+  codeInput.value = ''
+  previewError.value = ''
+  previewResult.value = null
+  sessionInput.value = ''
+  sessionEmail.value = ''
+  parsedSession.value = null
+  preflightError.value = ''
+  preflightResult.value = null
+  pricingRetries.value = 0
+  billingExpanded.value = false
+  billingForm.name = ''
+  billingForm.line1 = ''
+  billingForm.line2 = ''
+  billingForm.city = ''
+  billingForm.state = ''
+  billingForm.postal_code = ''
+  clientRequestId.value = ''
+  submitIdempotencyKey.value = ''
+  submitError.value = ''
+  activeOrderId.value = ''
+  activeOrderToken.value = ''
+  currentOrder.value = null
+  orderError.value = ''
+  orderTokenInvalid.value = false
+  autoOpenedForOrderId.value = ''
+  refreshSessionInput.value = ''
+  refreshSessionError.value = ''
+  refreshIdempotencyKey.value = ''
+  confirmingCancel.value = false
+  cancelIdempotencyKey.value = ''
+  invoice.value = null
+  clearActiveOrderRef()
+  emit('active-order-changed', null)
+}
+
+function resumeOrder(payload: {
+  orderId: string
+  orderToken: string
+  order?: CDKSanitizedRedemption
+}) {
+  enterOrderTracking(payload.orderId, payload.orderToken, payload.order)
+}
+
+defineExpose({
+  resumeOrder,
+})
+
+onBeforeUnmount(() => {
+  clearPricingTimer()
+  clearOrderPollTimer()
+})
+</script>
