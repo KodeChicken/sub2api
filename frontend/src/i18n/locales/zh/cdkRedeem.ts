@@ -27,7 +27,7 @@ export default {
   },
   redeem: {
     step1Title: '输入并预览兑换码',
-    step1Hint: '提交前不会消耗兑换码，仅预览产品、套餐与有效期信息。',
+    step1Hint: '提交前不会消耗兑换码，仅预览套餐信息。',
     codeLabel: '兑换码',
     codePlaceholder: '请输入完整兑换码',
     previewing: '预览中...',

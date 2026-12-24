@@ -27,7 +27,7 @@ export default {
   },
   redeem: {
     step1Title: 'Enter & Preview Code',
-    step1Hint: 'Previewing does not consume your code; it only displays product, plan, and expiry details.',
+    step1Hint: 'Previewing does not consume your code; it only displays plan details.',
     codeLabel: 'Redemption Code',
     codePlaceholder: 'Enter full redemption code',
     previewing: 'Previewing...',

@@ -121,6 +121,7 @@ type CDKPreflight struct {
 	AccountEmail    string `json:"account_email,omitempty"`
 	Product         string `json:"product,omitempty"`
 	Plan            string `json:"plan,omitempty"`
+	PlanID          string `json:"plan_id,omitempty"`
 	BillingRequired bool   `json:"billing_required,omitempty"`
 }
 
@@ -586,6 +587,7 @@ func (s *CDKRedeemService) Preflight(ctx context.Context, redemptionToken string
 		AccountEmail:    resp.AccountEmail,
 		Product:         sanitizeWhiteLabelText(resp.Product),
 		Plan:            sanitizeWhiteLabelText(resp.Plan),
+		PlanID:          sanitizeWhiteLabelText(resp.PlanID),
 		BillingRequired: resp.BillingRequired,
 	}, nil
 }

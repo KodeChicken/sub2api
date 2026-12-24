@@ -42,6 +42,7 @@ export interface CDKPreflightResponse {
   account_email?: string
   product?: string
   plan?: string
+  plan_id?: string
   billing_required?: boolean
 }
 
@@ -150,6 +151,7 @@ export interface CDKCodeLookup {
   status?: string
   product?: string
   plan?: string
+  plan_id?: string
   title?: string
   credential_type?: string
   account_email?: string
@@ -175,6 +177,7 @@ export interface CDKCodeBatchResultItem {
   status?: string
   product?: string
   plan?: string
+  plan_id?: string
   title?: string
   account_email?: string
   used_at?: string

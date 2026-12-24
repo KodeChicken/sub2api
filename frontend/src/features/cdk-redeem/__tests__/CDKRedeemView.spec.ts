@@ -10,7 +10,7 @@ import type { PublicSettings } from '@/types'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import CDKRedeemView from '../CDKRedeemView.vue'
-import { ACTIVE_ORDER_STORAGE_KEY } from '../sessionValidation'
+import { ACTIVE_ORDER_STORAGE_KEY, formatCDKPlanTier } from '../sessionValidation'
 
 const routeState = reactive<{ query: Record<string, string> }>({ query: {} })
 
@@ -322,9 +322,12 @@ describe('CDKRedeemView', () => {
     previewCode.mockResolvedValueOnce({
       redemption_token: 'rtok_123',
       credential_type: 'chatgpt_plus',
-      product: 'ChatGPT',
-      plan: 'Plus Monthly',
-      title: 'ChatGPT Plus',
+      product: 'gpt',
+      plan: 'ChatGPT Plus PH',
+      plan_id: 'plus',
+      title: 'ChatGPT Plus PH',
+      expires_at: '2027-01-01T00:00:00Z',
+      raw_summary: 'region PH summary note',
     })
 
     preflight
@@ -389,7 +392,15 @@ describe('CDKRedeemView', () => {
     await flushPromises()
 
     expect(previewCode).toHaveBeenCalledWith('CODE-SENSITIVE-999')
-    expect(wrapper.find('[data-testid="preview-result-card"]').exists()).toBe(true)
+    const previewCard = wrapper.get('[data-testid="preview-result-card"]')
+    const previewCardText = previewCard.text()
+    expect(previewCardText).toContain('Plus')
+    expect(previewCardText).not.toContain('ChatGPT Plus PH')
+    expect(previewCardText).not.toContain('PH')
+    expect(previewCardText).not.toContain('过期时间')
+    expect(previewCardText).not.toContain('摘要信息')
+    expect(previewCardText).not.toContain('region PH summary note')
+    expect(previewCard.get('dl').text()).not.toContain('gpt')
 
     await wrapper.get('[data-testid="step1-continue-btn"]').trigger('click')
     await flushPromises()
@@ -636,6 +647,66 @@ describe('CDKRedeemView', () => {
         expect(lower, `${path} contains forbidden white-label term`).not.toContain(term.toLowerCase())
       }
     }
+
+    wrapper.unmount()
+  })
+
+  it('normalizes plan tier without region or product prefix and hides expiry in lookup', async () => {
+    expect(formatCDKPlanTier('plus', 'ChatGPT Plus PH')).toBe('Plus')
+    expect(formatCDKPlanTier(undefined, 'ChatGPT Plus PH')).toBe('Plus')
+    expect(formatCDKPlanTier('pro_100', 'ChatGPT Pro 100 US')).toBe('Pro 100')
+    expect(formatCDKPlanTier(undefined, 'Pro100 TR')).toBe('Pro 100')
+    expect(formatCDKPlanTier('pro_200', 'ChatGPT Pro 200')).toBe('Pro 200')
+    expect(formatCDKPlanTier(undefined, 'Pro 200 JP')).toBe('Pro 200')
+
+    queryCode.mockResolvedValueOnce({
+      lookup: {
+        cdk_code: 'CODE-LOOKUP-PH',
+        status: 'consumed',
+        product: 'gpt',
+        plan: 'ChatGPT Plus PH',
+        plan_id: 'plus',
+        account_email: 'zh***@gmail.com',
+        expires_at: '2027-01-01T00:00:00Z',
+      },
+    })
+    batchQueryCodes.mockResolvedValueOnce({
+      total: 1,
+      max: 100,
+      results: [
+        {
+          cdk_code: 'CODE-BATCH-US',
+          status: 'consumed',
+          product: 'gpt',
+          plan: 'ChatGPT Pro 100 US',
+          plan_id: 'pro_100',
+          expires_at: '2027-01-01T00:00:00Z',
+        },
+      ],
+    })
+
+    const wrapper = mountCDKView({ authenticated: false, cdkEnabled: true })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="cdk-tab-lookup"]').trigger('click')
+    await wrapper.get('[data-testid="lookup-single-input"]').setValue('CODE-LOOKUP-PH')
+    await wrapper.get('[data-testid="lookup-single-btn"]').trigger('submit')
+    await flushPromises()
+
+    const singleText = wrapper.get('[data-testid="lookup-single-result"]').text()
+    expect(singleText).toContain('Plus')
+    expect(singleText).not.toContain('gpt')
+    expect(singleText).not.toContain('ChatGPT Plus PH')
+    expect(singleText).not.toContain('过期时间')
+
+    await wrapper.get('[data-testid="lookup-batch-input"]').setValue('CODE-BATCH-US')
+    await wrapper.get('[data-testid="lookup-batch-btn"]').trigger('submit')
+    await flushPromises()
+
+    const batchCells = wrapper.findAll('tbody td')
+    expect(batchCells[2].text()).toBe('Pro 100')
+    expect(batchCells[2].text()).not.toContain('gpt')
+    expect(batchCells[2].text()).not.toContain('US')
 
     wrapper.unmount()
   })

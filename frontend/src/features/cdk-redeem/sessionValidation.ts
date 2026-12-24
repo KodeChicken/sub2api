@@ -164,3 +164,43 @@ export function formatCDKDateTime(value: string | undefined | null): string {
   if (Number.isNaN(date.getTime())) return value
   return date.toLocaleString()
 }
+
+const PLAN_TIER_MATCHERS: ReadonlyArray<[RegExp, string]> = [
+  [/(?:^|[\s_-])pro[\s_-]*200(?:$|[\s_-])/i, 'Pro 200'],
+  [/(?:^|[\s_-])pro[\s_-]*100(?:$|[\s_-])/i, 'Pro 100'],
+  [/(?:^|[\s_-])plus(?:$|[\s_-])/i, 'Plus'],
+  [/(?:^|[\s_-])pro(?:$|[\s_-])/i, 'Pro'],
+  [/(?:^|[\s_-])team(?:$|[\s_-])/i, 'Team'],
+  [/(?:^|[\s_-])business(?:$|[\s_-])/i, 'Business'],
+  [/(?:^|[\s_-])go(?:$|[\s_-])/i, 'Go'],
+]
+
+/**
+ * Normalizes upstream plan_id / plan / title values to a clean tier label
+ * (e.g. "Plus", "Pro 100", "Pro 200") without product prefix or region suffix.
+ */
+export function formatCDKPlanTier(
+  planId?: string | null,
+  plan?: string | null,
+  fallback?: string | null,
+): string {
+  const candidates = [planId, plan, fallback]
+    .map((value) => (typeof value === 'string' ? value.trim() : ''))
+    .filter(Boolean)
+
+  for (const candidate of candidates) {
+    for (const [pattern, label] of PLAN_TIER_MATCHERS) {
+      if (pattern.test(candidate)) {
+        return label
+      }
+    }
+  }
+
+  if (candidates.length === 0) return ''
+  return candidates[0]
+    .replace(/^chatgpt\s+/i, '')
+    .replace(/\s+[A-Z]{2}$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}

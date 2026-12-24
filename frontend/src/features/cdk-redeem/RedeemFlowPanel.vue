@@ -92,7 +92,7 @@
           <div class="flex items-center gap-2">
             <Icon name="checkCircle" size="md" class="text-emerald-600 dark:text-emerald-400" />
             <h3 class="text-sm font-semibold text-emerald-900 dark:text-emerald-200">
-              {{ previewResult.title || previewResult.product || t('cdkRedeem.redeem.previewReady') }}
+              {{ t('cdkRedeem.redeem.previewReady') }}
             </h3>
           </div>
           <span
@@ -103,24 +103,15 @@
           </span>
         </div>
 
-        <dl class="grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
-          <div v-if="previewResult.product">
-            <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.product') }}</dt>
-            <dd class="font-medium text-gray-900 dark:text-white">{{ previewResult.product }}</dd>
-          </div>
-          <div v-if="previewResult.plan">
+        <dl
+          v-if="formatCDKPlanTier(previewResult.plan_id, previewResult.plan, previewResult.title)"
+          class="grid grid-cols-1 gap-2 text-sm"
+        >
+          <div>
             <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.plan') }}</dt>
-            <dd class="font-medium text-gray-900 dark:text-white">{{ previewResult.plan }}</dd>
-          </div>
-          <div v-if="previewResult.expires_at">
-            <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.expiresAt') }}</dt>
             <dd class="font-medium text-gray-900 dark:text-white">
-              {{ formatCDKDateTime(previewResult.expires_at) }}
+              {{ formatCDKPlanTier(previewResult.plan_id, previewResult.plan, previewResult.title) }}
             </dd>
-          </div>
-          <div v-if="previewResult.raw_summary" class="sm:col-span-2">
-            <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.summary') }}</dt>
-            <dd class="text-gray-800 dark:text-gray-200">{{ previewResult.raw_summary }}</dd>
           </div>
         </dl>
 
@@ -262,7 +253,7 @@
         </button>
       </div>
 
-      <dl class="grid grid-cols-1 gap-3 rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm sm:grid-cols-3 dark:border-dark-700 dark:bg-dark-800/50">
+      <dl class="grid grid-cols-1 gap-3 rounded-xl border border-gray-200 bg-gray-50 p-4 text-sm sm:grid-cols-2 dark:border-dark-700 dark:bg-dark-800/50">
         <div>
           <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.accountEmail') }}</dt>
           <dd class="mt-0.5 break-all font-medium text-gray-900 dark:text-white">
@@ -270,15 +261,15 @@
           </dd>
         </div>
         <div>
-          <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.product') }}</dt>
-          <dd class="mt-0.5 font-medium text-gray-900 dark:text-white">
-            {{ preflightResult?.product || previewResult?.product || '-' }}
-          </dd>
-        </div>
-        <div>
           <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.plan') }}</dt>
           <dd class="mt-0.5 font-medium text-gray-900 dark:text-white">
-            {{ preflightResult?.plan || previewResult?.plan || '-' }}
+            {{
+              formatCDKPlanTier(
+                preflightResult?.plan_id || previewResult?.plan_id,
+                preflightResult?.plan || previewResult?.plan,
+                previewResult?.title,
+              ) || '-'
+            }}
           </dd>
         </div>
       </dl>
@@ -471,7 +462,7 @@
           <div>
             <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.plan') }}</dt>
             <dd class="mt-0.5 font-medium text-gray-900 dark:text-white">
-              {{ [currentOrder?.product, currentOrder?.plan].filter(Boolean).join(' · ') || '-' }}
+              {{ formatCDKPlanTier(currentOrder?.plan_id, currentOrder?.plan) || '-' }}
             </dd>
           </div>
           <div v-if="currentOrder?.created_at">
@@ -746,6 +737,7 @@ import {
   US_ZIP_REGEX,
   clearActiveOrderRef,
   formatCDKDateTime,
+  formatCDKPlanTier,
   generateClientUUID,
   isTerminalOrderStatus,
   parseAndValidateChatGPTSession,

@@ -57,15 +57,11 @@
           </span>
         </div>
 
-        <dl class="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
+        <dl class="grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
           <div>
             <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.plan') }}</dt>
             <dd class="mt-0.5 font-medium text-gray-900 dark:text-white">
-              {{
-                [singleResult.lookup.product, singleResult.lookup.plan || singleResult.lookup.title]
-                  .filter(Boolean)
-                  .join(' · ') || '-'
-              }}
+              {{ formatCDKPlanTier(singleResult.lookup.plan_id, singleResult.lookup.plan, singleResult.lookup.title) || '-' }}
             </dd>
           </div>
           <div>
@@ -78,12 +74,6 @@
             <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.lookup.usedAt') }}</dt>
             <dd class="mt-0.5 text-gray-800 dark:text-gray-200">
               {{ formatCDKDateTime(singleResult.lookup.used_at || singleResult.lookup.redeemed_at) }}
-            </dd>
-          </div>
-          <div>
-            <dt class="text-xs text-gray-500 dark:text-gray-400">{{ t('cdkRedeem.redeem.expiresAt') }}</dt>
-            <dd class="mt-0.5 text-gray-800 dark:text-gray-200">
-              {{ formatCDKDateTime(singleResult.lookup.expires_at) }}
             </dd>
           </div>
         </dl>
@@ -235,7 +225,7 @@ import {
   type CDKSanitizedRedemption,
 } from '@/api/cdkRedeem'
 import { resolveCDKErrorMessage } from './errorMessages'
-import { extractLookupOrderId, formatCDKDateTime } from './sessionValidation'
+import { extractLookupOrderId, formatCDKDateTime, formatCDKPlanTier } from './sessionValidation'
 
 const BATCH_MAX = 100
 
@@ -283,18 +273,19 @@ const normalizedBatchRows = computed(() => {
       nested?.status ||
       (item.found === false ? t('cdkRedeem.lookup.notFound') : item.message_code || item.reason || '-')
     const plan =
-      [item.product || nested?.product, item.plan || nested?.plan || item.title || nested?.title]
-        .filter(Boolean)
-        .join(' · ') || '-'
+      formatCDKPlanTier(
+        item.plan_id || nested?.plan_id,
+        item.plan || nested?.plan,
+        item.title || nested?.title,
+      ) || '-'
     const email = item.account_email || nested?.account_email || nested?.order?.account_email || '-'
     const usedAt = item.used_at || item.redeemed_at || nested?.used_at || nested?.redeemed_at
-    const expiresAt = item.expires_at || nested?.expires_at
     return {
       code: item.cdk_code || item.masked_code || nested?.cdk_code || nested?.masked_code || item.code || nested?.code || '-',
       status,
       plan,
       email,
-      time: usedAt ? formatCDKDateTime(usedAt) : formatCDKDateTime(expiresAt),
+      time: formatCDKDateTime(usedAt),
     }
   })
 })
