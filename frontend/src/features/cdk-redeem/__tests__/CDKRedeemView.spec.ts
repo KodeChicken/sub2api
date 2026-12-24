@@ -703,6 +703,9 @@ describe('CDKRedeemView', () => {
     await wrapper.get('[data-testid="lookup-batch-btn"]').trigger('submit')
     await flushPromises()
 
+    const batchHeaderText = wrapper.get('thead').text()
+    expect(batchHeaderText).toContain('套餐')
+    expect(batchHeaderText).not.toContain('产品')
     const batchCells = wrapper.findAll('tbody td')
     expect(batchCells[2].text()).toBe('Pro 100')
     expect(batchCells[2].text()).not.toContain('gpt')
