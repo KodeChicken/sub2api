@@ -4521,20 +4521,19 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	// 记录原始上游状态码，以便 ops 错误日志捕获真实的上游错误
 	upstreamMsg := service.ExtractUpstreamErrorMessage(responseBody)
 	service.SetOpsUpstreamError(c, statusCode, upstreamMsg, "")
+	// Same client error as ensureOpenAIStreamReadErrorResponse.
+	if failoverErr.StreamReadErrorCode != "" {
+		h.handleStreamingAwareErrorWithCode(
+			c, http.StatusBadGateway, "upstream_error", failoverErr.StreamReadErrorCode, failoverErr.ClientMessage, streamStarted, true,
+		)
+		return
+	}
 	if clientMessage := strings.TrimSpace(failoverErr.ClientMessage); clientMessage != "" {
 		clientStatus := failoverErr.ClientStatusCode
 		if clientStatus <= 0 {
 			clientStatus = statusCode
 		}
 		h.handleStreamingAwareError(c, clientStatus, "upstream_error", clientMessage, streamStarted)
-		return
-	}
-
-	// Same client error as ensureOpenAIStreamReadErrorResponse.
-	if failoverErr.StreamReadErrorCode != "" {
-		h.handleStreamingAwareErrorWithCode(
-			c, http.StatusBadGateway, "upstream_error", failoverErr.StreamReadErrorCode, failoverErr.ClientMessage, streamStarted, true,
-		)
 		return
 	}
 

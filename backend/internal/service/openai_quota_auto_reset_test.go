@@ -648,7 +648,9 @@ func (r *autoResetTestAccountRepo) stateForTest() *OpenAIAutoResetCreditState {
 func TestAutoResetCreditRequiresExplicitBooleanOptIn(t *testing.T) {
 	for _, enabled := range []any{nil, false, "true", "1", 1, float64(1), json.Number("1"), true} {
 		svc, repo, quota := newResetThresholdTestFixture(t, nil, 1)
-		quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit", ExpiresAt: time.Now().Add(time.Hour).Format(time.RFC3339)}}
+		expiry := time.Now().Add(time.Hour).Format(time.RFC3339)
+		quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "credit", ExpiresAt: expiry}}
+		quota.usage.RateLimitResetCredits.Credits = []OpenAIRateLimitResetCreditDetail{{ExpiresAt: expiry}}
 		repo.setExtraForTest(OpenAIAutoResetCreditEnabledExtraKey, enabled)
 		require.NoError(t, svc.evaluateAccount(t.Context(), 501))
 		if enabled == true {
