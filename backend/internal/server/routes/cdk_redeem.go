@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	cdkRedeemAccountCheckRateLimit = 6
-	cdkRedeemPublicOpRateLimit     = 30
-	cdkRedeemRateLimitWindow       = time.Minute
+	cdkRedeemAccountCheckRateLimit    = 6
+	cdkRedeemInvoiceDownloadRateLimit = 10
+	cdkRedeemPublicOpRateLimit        = 30
+	cdkRedeemRateLimitWindow          = time.Minute
 )
 
 // RegisterCDKRedeemRoutes registers the public stateless white-label CDK redemption endpoints.
@@ -58,5 +59,7 @@ func RegisterCDKRedeemRoutes(
 		cdk.POST("/code-queries", limit("cdk-redeem-code-queries", cdkRedeemPublicOpRateLimit), h.CDKRedeem.QueryCode)
 		cdk.POST("/code-batch-queries", limit("cdk-redeem-code-batch-queries", cdkRedeemPublicOpRateLimit), h.CDKRedeem.BatchQueryCodes)
 		cdk.POST("/account-checks", limit("cdk-redeem-account-check", cdkRedeemAccountCheckRateLimit), h.CDKRedeem.CheckAccount)
+		cdk.POST("/account-invoices", limit("cdk-redeem-account-invoices", cdkRedeemAccountCheckRateLimit), h.CDKRedeem.ListAccountInvoices)
+		cdk.POST("/account-invoices/download", limit("cdk-redeem-account-invoice-download", cdkRedeemInvoiceDownloadRateLimit), h.CDKRedeem.DownloadAccountInvoice)
 	}
 }

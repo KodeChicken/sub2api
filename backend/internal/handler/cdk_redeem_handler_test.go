@@ -107,6 +107,8 @@ func newCDKHandlerRouter(t *testing.T, handlerFn http.HandlerFunc) *gin.Engine {
 	g.POST("/code-queries", h.QueryCode)
 	g.POST("/code-batch-queries", h.BatchQueryCodes)
 	g.POST("/account-checks", h.CheckAccount)
+	g.POST("/account-invoices", h.ListAccountInvoices)
+	g.POST("/account-invoices/download", h.DownloadAccountInvoice)
 	return r
 }
 
@@ -258,6 +260,15 @@ func TestCDKRedeemHandler_AllEndpointsAndGuards(t *testing.T) {
 	// 13. Account check
 	w = doCDKReq(r, http.MethodPost, "/api/v1/cdk-redeem/account-checks", `{"session":{"accessToken":"t"}}`, nil)
 	require.Equal(t, http.StatusOK, w.Code)
+
+	// 14-15. Account invoice routes reject invalid session with 400 (never 401)
+	w = doCDKReq(r, http.MethodPost, "/api/v1/cdk-redeem/account-invoices", `{"session":{}}`, nil)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), "SESSION_TOKEN_INVALID")
+
+	w = doCDKReq(r, http.MethodPost, "/api/v1/cdk-redeem/account-invoices/download", `{"session":{},"invoice_id":"in_1"}`, nil)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), "SESSION_TOKEN_INVALID")
 }
 
 func TestCDKRedeemHandler_UpstreamErrorsNeverReturn401AndPropagateRetryAfter(t *testing.T) {

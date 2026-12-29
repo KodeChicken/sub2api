@@ -40,6 +40,11 @@ type cdkSessionRequest struct {
 	Session json.RawMessage `json:"session"`
 }
 
+type cdkInvoiceDownloadRequest struct {
+	Session   json.RawMessage `json:"session"`
+	InvoiceID string          `json:"invoice_id"`
+}
+
 type cdkCodeQueryRequest struct {
 	Code string `json:"code"`
 }
@@ -225,6 +230,42 @@ func (h *CDKRedeemHandler) CheckAccount(c *gin.Context) {
 		return
 	}
 	response.Success(c, res)
+}
+
+// ListAccountInvoices handles POST /api/v1/cdk-redeem/account-invoices.
+func (h *CDKRedeemHandler) ListAccountInvoices(c *gin.Context) {
+	var req cdkSessionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeCDKError(c, infraerrors.BadRequest("INVALID_REQUEST", "invalid request body"))
+		return
+	}
+	res, err := h.service.ListAccountInvoices(c.Request.Context(), req.Session)
+	if err != nil {
+		writeCDKError(c, err)
+		return
+	}
+	response.Success(c, res)
+}
+
+// DownloadAccountInvoice handles POST /api/v1/cdk-redeem/account-invoices/download.
+// Streams the official Stripe Invoice PDF directly from memory without storing it on disk.
+func (h *CDKRedeemHandler) DownloadAccountInvoice(c *gin.Context) {
+	var req cdkInvoiceDownloadRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeCDKError(c, infraerrors.BadRequest("INVALID_REQUEST", "invalid request body"))
+		return
+	}
+	res, err := h.service.DownloadAccountInvoicePDF(c.Request.Context(), req.Session, req.InvoiceID)
+	if err != nil {
+		writeCDKError(c, err)
+		return
+	}
+	c.Header("Content-Disposition", `attachment; filename="`+res.Filename+`"`)
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	c.Header("Pragma", "no-cache")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Length", strconv.Itoa(len(res.Data)))
+	c.Data(http.StatusOK, "application/pdf", res.Data)
 }
 
 func extractOrderToken(c *gin.Context) string {

@@ -10,7 +10,11 @@ import type { PublicSettings } from '@/types'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import CDKRedeemView from '../CDKRedeemView.vue'
-import { ACTIVE_ORDER_STORAGE_KEY, formatCDKPlanTier } from '../sessionValidation'
+import {
+  ACTIVE_ORDER_STORAGE_KEY,
+  formatCDKInvoiceAmount,
+  formatCDKPlanTier,
+} from '../sessionValidation'
 
 const routeState = reactive<{ query: Record<string, string> }>({ query: {} })
 
@@ -36,6 +40,8 @@ const {
   queryCode,
   batchQueryCodes,
   checkAccount,
+  listAccountInvoices,
+  downloadAccountInvoicePdf,
   handleNextAction,
   getStripeInstance,
   copyToClipboard,
@@ -53,6 +59,8 @@ const {
   queryCode: vi.fn(),
   batchQueryCodes: vi.fn(),
   checkAccount: vi.fn(),
+  listAccountInvoices: vi.fn(),
+  downloadAccountInvoicePdf: vi.fn(),
   handleNextAction: vi.fn(),
   getStripeInstance: vi.fn(),
   copyToClipboard: vi.fn(),
@@ -73,6 +81,8 @@ vi.mock('@/api/cdkRedeem', () => ({
     queryCode,
     batchQueryCodes,
     checkAccount,
+    listAccountInvoices,
+    downloadAccountInvoicePdf,
   },
 }))
 
@@ -712,5 +722,110 @@ describe('CDKRedeemView', () => {
     expect(batchCells[2].text()).not.toContain('US')
 
     wrapper.unmount()
+  })
+
+  it('lists account invoices from Session JSON or raw sessionToken, downloads Invoice PDF, and leaves storage empty', async () => {
+    vi.useFakeTimers()
+
+    expect(formatCDKPlanTier('chatgptprolite')).toBe('Pro 100')
+    expect(formatCDKInvoiceAmount(89600, 'sek')).toBe('SEK 896.00')
+    expect(formatCDKInvoiceAmount(86365, 'clp')).toBe('CLP 86,365')
+
+    const createObjectURLSpy = vi.fn(() => 'blob:mock-invoice')
+    const revokeObjectURLSpy = vi.fn()
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURLSpy })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeObjectURLSpy })
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    try {
+      listAccountInvoices
+        .mockResolvedValueOnce({
+          account_email: 'buyer@example.com',
+          invoices: [
+            {
+              id: 'in_sek_1',
+              created_at: '2026-12-22T11:57:32Z',
+              amount: 89600,
+              currency: 'sek',
+              status: 'paid',
+              plan: 'chatgptprolite',
+              downloadable: true,
+            },
+            {
+              id: 'in_clp_2',
+              created_at: '2026-11-26T00:00:00Z',
+              amount: 86365,
+              currency: 'clp',
+              status: 'open',
+              plan: 'chatgptprolite',
+              downloadable: false,
+            },
+          ],
+        })
+        .mockRejectedValueOnce({
+          status: 429,
+          reason: 'RATE_LIMITED',
+          message: 'Too many requests',
+          retryAfter: 4,
+        })
+
+      downloadAccountInvoicePdf.mockResolvedValueOnce({
+        blob: new Blob(['%PDF-1.4\n%%EOF'], { type: 'application/pdf' }),
+        filename: 'Invoice-R44R5MEO-0001.pdf',
+      })
+
+      const wrapper = mountCDKView({ authenticated: false, cdkEnabled: true })
+      await flushPromises()
+
+      const invoiceTab = wrapper.get('[data-testid="cdk-tab-invoice"]')
+      expect(invoiceTab.text()).toBe('下载账单')
+      await invoiceTab.trigger('click')
+
+      // Query with raw sessionToken (JWE format)
+      const rawJwe = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..nonce.cipher.tag'
+      await wrapper.get('[data-testid="invoice-session-input"]').setValue(rawJwe)
+      await wrapper.get('[data-testid="invoice-query-btn"]').trigger('submit')
+      await flushPromises()
+
+      expect(listAccountInvoices).toHaveBeenCalledWith({ sessionToken: rawJwe })
+      const cardText = wrapper.get('[data-testid="invoice-list-card"]').text()
+      expect(cardText).toContain('buyer@example.com')
+      expect(cardText).toContain('Pro 100')
+      expect(cardText).toContain('SEK 896.00')
+      expect(cardText).toContain('CLP 86,365')
+      expect(cardText).toContain('已支付')
+      expect(cardText).toContain('待付款')
+
+      // Download Invoice PDF for first row
+      await wrapper.get('[data-testid="download-invoice-btn-in_sek_1"]').trigger('click')
+      await flushPromises()
+
+      expect(downloadAccountInvoicePdf).toHaveBeenCalledWith({ sessionToken: rawJwe }, 'in_sek_1')
+      expect(createObjectURLSpy).toHaveBeenCalledTimes(1)
+      expect(clickSpy).toHaveBeenCalledTimes(1)
+      expect(revokeObjectURLSpy).toHaveBeenCalledWith('blob:mock-invoice')
+
+      // Zero browser storage invariant
+      expect(localStorage.length).toBe(0)
+      expect(sessionStorage.length).toBe(0)
+
+      // Trigger 429 countdown using full Session JSON
+      await wrapper.get('[data-testid="invoice-session-input"]').setValue(SAMPLE_SESSION_JSON)
+      await wrapper.get('[data-testid="invoice-query-btn"]').trigger('submit')
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="invoice-rate-limit"]').text()).toContain('4 秒')
+      await vi.advanceTimersByTimeAsync(2000)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="invoice-rate-limit"]').text()).toContain('2 秒')
+
+      wrapper.unmount()
+    } finally {
+      clickSpy.mockRestore()
+      Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: origCreateObjectURL })
+      Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: origRevokeObjectURL })
+    }
   })
 })

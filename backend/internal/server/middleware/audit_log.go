@@ -168,6 +168,8 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/cdk-redeem/code-queries":                      {},
 	"POST /api/v1/cdk-redeem/code-batch-queries":                {},
 	"POST /api/v1/cdk-redeem/account-checks":                    {},
+	"POST /api/v1/cdk-redeem/account-invoices":                  {},
+	"POST /api/v1/cdk-redeem/account-invoices/download":         {},
 }
 
 // NewAuditLogMiddleware 创建审计中间件。

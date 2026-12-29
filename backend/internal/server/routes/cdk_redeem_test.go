@@ -74,7 +74,7 @@ func TestCDKRedeemRoutes_PublicNoJWTAndNilSafe(t *testing.T) {
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusTooManyRequests, w.Code)
 
-	// Verify all 13 public routes are registered.
+	// Verify all 15 public routes are registered.
 	registered := map[string]bool{}
 	for _, rt := range r.Routes() {
 		registered[rt.Method+" "+rt.Path] = true
@@ -93,9 +93,28 @@ func TestCDKRedeemRoutes_PublicNoJWTAndNilSafe(t *testing.T) {
 		"POST /api/v1/cdk-redeem/code-queries",
 		"POST /api/v1/cdk-redeem/code-batch-queries",
 		"POST /api/v1/cdk-redeem/account-checks",
+		"POST /api/v1/cdk-redeem/account-invoices",
+		"POST /api/v1/cdk-redeem/account-invoices/download",
 	} {
 		require.True(t, registered[route], "missing route %s", route)
 	}
+
+	// Verify /account-invoices/download is rate limited at 10/min on separate IP.
+	for i := 1; i <= cdkRedeemInvoiceDownloadRateLimit; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/cdk-redeem/account-invoices/download", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "198.51.100.12:1234"
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusNotFound, w.Code, "invoice download attempt %d", i)
+		require.NotEqual(t, http.StatusUnauthorized, w.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cdk-redeem/account-invoices/download", strings.NewReader(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "198.51.100.12:1234"
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	require.Equal(t, http.StatusTooManyRequests, w.Code)
 }
 
 func TestCDKRedeemAdminRoutes_StepUpAndPermissions(t *testing.T) {

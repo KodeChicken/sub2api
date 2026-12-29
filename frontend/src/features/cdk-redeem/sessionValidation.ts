@@ -166,14 +166,132 @@ export function formatCDKDateTime(value: string | undefined | null): string {
 }
 
 const PLAN_TIER_MATCHERS: ReadonlyArray<[RegExp, string]> = [
-  [/(?:^|[\s_-])pro[\s_-]*200(?:$|[\s_-])/i, 'Pro 200'],
-  [/(?:^|[\s_-])pro[\s_-]*100(?:$|[\s_-])/i, 'Pro 100'],
-  [/(?:^|[\s_-])plus(?:$|[\s_-])/i, 'Plus'],
-  [/(?:^|[\s_-])pro(?:$|[\s_-])/i, 'Pro'],
-  [/(?:^|[\s_-])team(?:$|[\s_-])/i, 'Team'],
-  [/(?:^|[\s_-])business(?:$|[\s_-])/i, 'Business'],
-  [/(?:^|[\s_-])go(?:$|[\s_-])/i, 'Go'],
+  [/(?:^|[\s_-]|chatgpt)pro[\s_-]*200(?:$|[\s_-])/i, 'Pro 200'],
+  [/(?:^|[\s_-]|chatgpt)pro[\s_-]*(?:100|lite)(?:$|[\s_-])/i, 'Pro 100'],
+  [/(?:^|[\s_-]|chatgpt)plus(?:$|[\s_-])/i, 'Plus'],
+  [/(?:^|[\s_-]|chatgpt)pro(?:$|[\s_-])/i, 'Pro'],
+  [/(?:^|[\s_-]|chatgpt)team(?:$|[\s_-])/i, 'Team'],
+  [/(?:^|[\s_-]|chatgpt)business(?:$|[\s_-])/i, 'Business'],
+  [/(?:^|[\s_-]|chatgpt)go(?:$|[\s_-])/i, 'Go'],
 ]
+
+export type InvoiceSessionInputResult =
+  | {
+      ok: true
+      session: Record<string, unknown>
+    }
+  | {
+      ok: false
+      errorKey:
+        | 'cdkRedeem.validation.invoiceTokenRequired'
+        | 'cdkRedeem.validation.invoiceTokenInvalid'
+    }
+
+const SESSION_COOKIE_PREFIX = '__Secure-next-auth.session-token='
+
+/**
+ * Validates ChatGPT Session JSON (accessToken/sessionToken, email optional)
+ * or a raw sessionToken / accessToken string for stateless invoice lookup.
+ */
+export function parseAndValidateInvoiceSessionInput(raw: string): InvoiceSessionInputResult {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { ok: false, errorKey: 'cdkRedeem.validation.invoiceTokenRequired' }
+  }
+
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return { ok: false, errorKey: 'cdkRedeem.validation.invoiceTokenInvalid' }
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, errorKey: 'cdkRedeem.validation.invoiceTokenInvalid' }
+    }
+    const session = parsed as Record<string, unknown>
+    const hasToken = [
+      session.accessToken,
+      session.access_token,
+      session.sessionToken,
+      session.session_token,
+    ].some((value) => typeof value === 'string' && value.trim().length > 0)
+    if (!hasToken) {
+      return { ok: false, errorKey: 'cdkRedeem.validation.invoiceTokenInvalid' }
+    }
+    return { ok: true, session }
+  }
+
+  let token = trimmed
+  if (/^bearer\s+/i.test(token)) {
+    token = token.replace(/^bearer\s+/i, '').trim()
+  }
+  if (token.startsWith(SESSION_COOKIE_PREFIX)) {
+    token = token.slice(SESSION_COOKIE_PREFIX.length).trim()
+  }
+  if (!token || /\s/.test(token)) {
+    return { ok: false, errorKey: 'cdkRedeem.validation.invoiceTokenInvalid' }
+  }
+
+  const parts = token.split('.')
+  if (parts.length === 3) {
+    try {
+      const normalized = parts[0].replace(/-/g, '+').replace(/_/g, '/')
+      const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
+      const header = JSON.parse(atob(padded)) as Record<string, unknown>
+      if (typeof header.alg === 'string' && header.alg.trim().toLowerCase() !== 'dir') {
+        return { ok: true, session: { accessToken: token } }
+      }
+    } catch {
+      // Fall through to treat as opaque/JWE sessionToken
+    }
+  }
+  return { ok: true, session: { sessionToken: token } }
+}
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'BIF',
+  'CLP',
+  'DJF',
+  'GNF',
+  'JPY',
+  'KMF',
+  'KRW',
+  'MGA',
+  'PYG',
+  'RWF',
+  'UGX',
+  'VND',
+  'VUV',
+  'XAF',
+  'XOF',
+  'XPF',
+])
+
+const THREE_DECIMAL_CURRENCIES = new Set(['BHD', 'JOD', 'KWD', 'OMR', 'TND'])
+
+/**
+ * Formats Stripe minor-unit amounts into a clean display string such as
+ * "SEK 896.00" or "CLP 86,365".
+ */
+export function formatCDKInvoiceAmount(amountMinor: number, currency: string): string {
+  const code = (currency || '').trim().toUpperCase()
+  if (!Number.isFinite(amountMinor)) {
+    return code || '-'
+  }
+  const decimals = ZERO_DECIMAL_CURRENCIES.has(code)
+    ? 0
+    : THREE_DECIMAL_CURRENCIES.has(code)
+      ? 3
+      : 2
+  const divisor = 10 ** decimals
+  const major = amountMinor / divisor
+  const formatted = major.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  })
+  return code ? `${code} ${formatted}` : formatted
+}
 
 /**
  * Normalizes upstream plan_id / plan / title values to a clean tier label

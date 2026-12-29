@@ -68,6 +68,7 @@
           @resume-order="handleResumeFromLookup"
         />
         <AccountCheckPanel v-show="activeTab === 'check'" />
+        <AccountInvoicePanel v-show="activeTab === 'invoice'" />
       </template>
     </div>
   </AppLayout>
@@ -151,6 +152,7 @@
           @resume-order="handleResumeFromLookup"
         />
         <AccountCheckPanel v-show="activeTab === 'check'" />
+        <AccountInvoicePanel v-show="activeTab === 'invoice'" />
       </template>
     </main>
   </div>
@@ -169,6 +171,7 @@ import CDKPublicNavBar from './CDKPublicNavBar.vue'
 import RedeemFlowPanel from './RedeemFlowPanel.vue'
 import CodeLookupPanel from './CodeLookupPanel.vue'
 import AccountCheckPanel from './AccountCheckPanel.vue'
+import AccountInvoicePanel from './AccountInvoicePanel.vue'
 import {
   clearActiveOrderRef,
   loadActiveOrderRef,
@@ -176,7 +179,7 @@ import {
   type ActiveOrderRef,
 } from './sessionValidation'
 
-type TabKey = 'redeem' | 'lookup' | 'check'
+type TabKey = 'redeem' | 'lookup' | 'check' | 'invoice'
 
 const route = useRoute()
 const { t } = useI18n()
@@ -201,6 +204,7 @@ const tabs = computed(() => [
   { key: 'redeem' as TabKey, label: t('cdkRedeem.tabs.redeem') },
   { key: 'lookup' as TabKey, label: t('cdkRedeem.tabs.lookup') },
   { key: 'check' as TabKey, label: t('cdkRedeem.tabs.check') },
+  { key: 'invoice' as TabKey, label: t('cdkRedeem.tabs.invoice') },
 ])
 
 function handleActiveOrderChanged(orderRef: ActiveOrderRef | null) {

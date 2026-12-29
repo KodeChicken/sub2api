@@ -127,6 +127,78 @@ func NormalizeBaseURL(rawURL string, allowInsecureLocal bool) (string, error) {
 	return ValidateBaseURL(rawURL, allowInsecureLocal)
 }
 
+// ValidateExternalURL parses and validates an external HTTP(S) URL against SSRF constraints
+// and an optional host allowlist predicate.
+func ValidateExternalURL(rawURL string, allowInsecureLocal bool, allowHost func(host string) bool) (*url.URL, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, ErrInvalidBaseURL
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return nil, ErrInvalidBaseURL
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if host == "" {
+		return nil, ErrInvalidBaseURL
+	}
+	if allowInsecureLocal {
+		if scheme != "http" && scheme != "https" {
+			return nil, ErrInvalidBaseURL
+		}
+	} else {
+		if scheme != "https" {
+			return nil, ErrInvalidBaseURL
+		}
+		if isBlockedHostname(host) {
+			return nil, ErrInvalidBaseURL
+		}
+		if ip := net.ParseIP(host); ip != nil && isBlockedIP(ip) {
+			return nil, ErrInvalidBaseURL
+		}
+	}
+	if allowHost != nil && !allowHost(host) {
+		return nil, ErrInvalidBaseURL
+	}
+	u.Scheme = scheme
+	return u, nil
+}
+
+// NewSafeHTTPClient builds an HTTP client with SSRF-safe DNS/IP dialing and redirect handling.
+func NewSafeHTTPClient(timeout time.Duration, allowInsecureLocal bool, checkRedirect func(req *http.Request, via []*http.Request) error) *http.Client {
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+	}
+	if allowInsecureLocal {
+		transport.DialContext = dialer.DialContext
+	} else {
+		transport.DialContext = safeDialContext(dialer)
+	}
+	if checkRedirect == nil {
+		checkRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: checkRedirect,
+	}
+}
+
 func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)

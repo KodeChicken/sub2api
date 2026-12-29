@@ -63,8 +63,10 @@ type CDKRedeemService struct {
 	settingService            *SettingService
 	hmacKey                   []byte
 	nowFn                     func() time.Time
-	allowInsecureLocalForTest bool
-	httpClientForTest         *http.Client
+	allowInsecureLocalForTest   bool
+	httpClientForTest           *http.Client
+	chatgptBaseURLForTest       string
+	stripeInvoiceDataURLForTest string
 }
 
 // NewCDKRedeemService creates a CDKRedeemService wired with settings storage, encryption, and HMAC key derivation.

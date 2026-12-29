@@ -95,6 +95,8 @@ export function resolveCDKErrorMessage(
       return t('cdkRedeem.errors.CDK_ORDER_TOKEN_INVALID')
     case 'CDK_REDEEM_DISABLED':
       return t('cdkRedeem.errors.CDK_REDEEM_DISABLED')
+    case 'INVOICE_NOT_FOUND':
+      return t('cdkRedeem.errors.INVOICE_NOT_FOUND')
     default:
       break
   }

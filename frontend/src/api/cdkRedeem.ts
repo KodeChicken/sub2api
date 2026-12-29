@@ -221,6 +221,26 @@ export interface CDKAccountCheckResponse {
   }
 }
 
+export interface CDKAccountInvoiceItem {
+  id: string
+  created_at: string
+  amount: number
+  currency: string
+  status: string
+  plan?: string
+  downloadable: boolean
+}
+
+export interface CDKAccountInvoiceListResponse {
+  account_email?: string
+  invoices: CDKAccountInvoiceItem[]
+}
+
+export interface CDKDownloadedInvoiceBlob {
+  blob: Blob
+  filename: string
+}
+
 export const cdkRedeemClient: AxiosInstance = axios.create({
   baseURL: getAPIBaseURL(),
   timeout: 30000,
@@ -311,16 +331,27 @@ cdkRedeemClient.interceptors.response.use(
     }
     return response
   },
-  (error: AxiosError<ApiResponse<unknown>>) => {
+  async (error: AxiosError<ApiResponse<unknown>>) => {
     if (error.code === 'ERR_CANCELED' || axios.isCancel(error)) {
       return Promise.reject(error)
     }
 
     if (error.response) {
-      const payload =
-        error.response.data && typeof error.response.data === 'object' && !Array.isArray(error.response.data)
-          ? (error.response.data as unknown as Record<string, unknown>)
-          : {}
+      let payload: Record<string, unknown> = {}
+      const rawData = error.response.data as unknown
+      if (rawData instanceof Blob) {
+        try {
+          const text = await rawData.text()
+          const parsed = JSON.parse(text) as unknown
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            payload = parsed as Record<string, unknown>
+          }
+        } catch {
+          payload = {}
+        }
+      } else if (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) {
+        payload = rawData as Record<string, unknown>
+      }
       return Promise.reject(
         buildError(error.response.status, payload, error.message || 'Request failed', error.response.headers),
       )
@@ -337,6 +368,30 @@ cdkRedeemClient.interceptors.response.use(
 
 function orderPath(id: string, suffix = ''): string {
   return `/cdk-redeem/redemptions/${encodeURIComponent(id)}${suffix}`
+}
+
+function parseDownloadFilename(contentDisposition: unknown, fallbackId: string): string {
+  if (typeof contentDisposition === 'string' && contentDisposition.trim()) {
+    const utf8Match = contentDisposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)
+    if (utf8Match?.[1]) {
+      try {
+        const decoded = decodeURIComponent(utf8Match[1].trim())
+        if (decoded) return decoded
+      } catch {
+        // Ignore malformed percent-encoding and try quoted filename
+      }
+    }
+    const quotedMatch = contentDisposition.match(/filename\s*=\s*"([^"]+)"/i)
+    if (quotedMatch?.[1]?.trim()) {
+      return quotedMatch[1].trim()
+    }
+    const plainMatch = contentDisposition.match(/filename\s*=\s*([^;]+)/i)
+    if (plainMatch?.[1]?.trim()) {
+      return plainMatch[1].trim()
+    }
+  }
+  const safeId = fallbackId.replace(/[^A-Za-z0-9._-]+/g, '_') || 'document'
+  return `Invoice-${safeId}.pdf`
 }
 
 export const cdkRedeemAPI = {
@@ -489,6 +544,32 @@ export const cdkRedeemAPI = {
       { session },
     )
     return data
+  },
+
+  async listAccountInvoices(
+    session: Record<string, unknown>,
+  ): Promise<CDKAccountInvoiceListResponse> {
+    const { data } = await cdkRedeemClient.post<CDKAccountInvoiceListResponse>(
+      '/cdk-redeem/account-invoices',
+      { session },
+    )
+    return data
+  },
+
+  async downloadAccountInvoicePdf(
+    session: Record<string, unknown>,
+    invoiceId: string,
+  ): Promise<CDKDownloadedInvoiceBlob> {
+    const response = await cdkRedeemClient.post<Blob>(
+      '/cdk-redeem/account-invoices/download',
+      { session, invoice_id: invoiceId },
+      { responseType: 'blob' },
+    )
+    const filename = parseDownloadFilename(response.headers?.['content-disposition'], invoiceId)
+    return {
+      blob: response.data,
+      filename,
+    }
   },
 }
 
